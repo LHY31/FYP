@@ -1,0 +1,9 @@
+streamlit>=1.40
+pandas
+numpy
+scikit-learn==1.9.1
+imbalanced-learn==0.14.2
+joblib
+plotly
+openai
+pypdf
