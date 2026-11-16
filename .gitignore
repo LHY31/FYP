@@ -1,0 +1,6 @@
+venv/
+**/venv/
+.DS_Store
+**/secrets.toml
+*.db
+__pycache__/

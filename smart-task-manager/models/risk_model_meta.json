@@ -1,0 +1,159 @@
+{
+  "features": [
+    "mental_state",
+    "procrastination_index",
+    "study_hours_per_day",
+    "consistency_score",
+    "focus_score",
+    "motivation_level",
+    "revision_efficiency",
+    "burnout_risk",
+    "stress_level",
+    "social_media_hours",
+    "assignment_completion_rate",
+    "attendance_percentage",
+    "financial_stress",
+    "deep_work_sessions",
+    "sleep_hours"
+  ],
+  "numeric_features": [
+    "procrastination_index",
+    "study_hours_per_day",
+    "consistency_score",
+    "focus_score",
+    "motivation_level",
+    "revision_efficiency",
+    "burnout_risk",
+    "stress_level",
+    "social_media_hours",
+    "assignment_completion_rate",
+    "attendance_percentage",
+    "financial_stress",
+    "deep_work_sessions",
+    "sleep_hours"
+  ],
+  "categorical_features": [
+    "mental_state"
+  ],
+  "feature_ranges": {
+    "procrastination_index": [
+      1.0,
+      10.0
+    ],
+    "study_hours_per_day": [
+      0.5,
+      8.8
+    ],
+    "consistency_score": [
+      1.0,
+      10.0
+    ],
+    "focus_score": [
+      1.0,
+      10.0
+    ],
+    "motivation_level": [
+      1.0,
+      10.0
+    ],
+    "revision_efficiency": [
+      1.0,
+      10.0
+    ],
+    "burnout_risk": [
+      1.0,
+      10.0
+    ],
+    "stress_level": [
+      1.0,
+      10.0
+    ],
+    "social_media_hours": [
+      0.0,
+      8.9
+    ],
+    "assignment_completion_rate": [
+      40.0,
+      100.0
+    ],
+    "attendance_percentage": [
+      50.0,
+      100.0
+    ],
+    "financial_stress": [
+      1.0,
+      10.0
+    ],
+    "deep_work_sessions": [
+      0.0,
+      7.0
+    ],
+    "sleep_hours": [
+      3.0,
+      10.0
+    ]
+  },
+  "feature_medians": {
+    "procrastination_index": 6.0,
+    "study_hours_per_day": 4.0,
+    "consistency_score": 6.0,
+    "focus_score": 6.0,
+    "motivation_level": 6.0,
+    "revision_efficiency": 5.0,
+    "burnout_risk": 6.0,
+    "stress_level": 6.0,
+    "social_media_hours": 2.9,
+    "assignment_completion_rate": 70.0,
+    "attendance_percentage": 74.0,
+    "financial_stress": 6.0,
+    "deep_work_sessions": 4.0,
+    "sleep_hours": 6.5
+  },
+  "categorical_options": {
+    "mental_state": [
+      "Balanced",
+      "Burnout",
+      "Distracted",
+      "Focused"
+    ]
+  },
+  "class_order_performance": [
+    "Low",
+    "Medium",
+    "High"
+  ],
+  "performance_to_risk": {
+    "Low": "High",
+    "Medium": "Medium",
+    "High": "Low"
+  },
+  "test_metrics": {
+    "Accuracy": 0.7467,
+    "F1 (macro)": 0.7409,
+    "Recall: HIGH-risk class": 0.8326
+  },
+  "best_params": {
+    "model__C": 1
+  },
+  "model_type": "LogisticRegression",
+  "risk_coefficients": {
+    "mental_state_Focused": -1.7086,
+    "consistency_score": -1.2605,
+    "study_hours_per_day": -1.2543,
+    "focus_score": -1.1745,
+    "revision_efficiency": -0.8593,
+    "motivation_level": -0.8315,
+    "assignment_completion_rate": -0.7597,
+    "attendance_percentage": -0.594,
+    "deep_work_sessions": -0.4046,
+    "sleep_hours": -0.3837,
+    "mental_state_Balanced": -0.1878,
+    "mental_state_Distracted": 0.0326,
+    "financial_stress": 0.4735,
+    "social_media_hours": 0.7163,
+    "stress_level": 0.7791,
+    "burnout_risk": 0.8932,
+    "procrastination_index": 1.1343,
+    "mental_state_Burnout": 1.8645
+  }
+}
