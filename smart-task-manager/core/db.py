@@ -1,5 +1,7 @@
 """SQLite database layer: users, assignments, subtasks and roles."""
+import hashlib
 import json
+import secrets
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
@@ -14,7 +16,8 @@ CREATE TABLE IF NOT EXISTS users (
     profile_json  TEXT,            -- onboarding questionnaire answers
     risk_level    TEXT,            -- High / Medium / Low (student-level, from ML model)
     risk_probs    TEXT,            -- JSON {High:..., Medium:..., Low:...}
-    daily_hours   REAL DEFAULT 3   -- hours per day the student can study (capacity)
+    daily_hours   REAL DEFAULT 3,  -- hours per day the student can study (capacity)
+    password_hash TEXT             -- optional; "salt$hash" (PBKDF2-SHA256)
 );
 CREATE TABLE IF NOT EXISTS assignments (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -59,18 +62,52 @@ def connect():
 def init_db():
     with connect() as con:
         con.executescript(SCHEMA)
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(users)")}
+        if "password_hash" not in cols:          # migrate databases created before passwords existed
+            con.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
 
 
 # ---------------- users ----------------
-def get_or_create_user(username: str) -> dict:
-    username = username.strip().lower()
+def _hash_password(password: str, salt: str | None = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 200_000).hex()
+    return f"{salt}${digest}"
+
+
+def check_password(user: dict, password: str) -> bool:
+    stored = user.get("password_hash")
+    if not stored:
+        return True
+    salt = stored.split("$", 1)[0]
+    return secrets.compare_digest(_hash_password(password, salt), stored)
+
+
+def get_user_by_name(username: str) -> dict | None:
     with connect() as con:
-        row = con.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
-        if row is None:
-            con.execute("INSERT INTO users (username, created_at) VALUES (?, ?)",
-                        (username, datetime.now().isoformat(timespec="seconds")))
-            row = con.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
-    return dict(row)
+        row = con.execute("SELECT * FROM users WHERE username = ?", (username.strip().lower(),)).fetchone()
+    return dict(row) if row else None
+
+
+def create_user(username: str, password: str | None = None) -> dict:
+    with connect() as con:
+        con.execute("INSERT INTO users (username, created_at, password_hash) VALUES (?, ?, ?)",
+                    (username.strip().lower(), datetime.now().isoformat(timespec="seconds"),
+                     _hash_password(password) if password else None))
+    return get_user_by_name(username)
+
+
+def set_password(user_id: int, password: str):
+    with connect() as con:
+        con.execute("UPDATE users SET password_hash=? WHERE id=?", (_hash_password(password), user_id))
+
+
+def get_or_create_user(username: str) -> dict:
+    return get_user_by_name(username) or create_user(username)
+
+
+def set_daily_hours(user_id: int, daily_hours: float):
+    with connect() as con:
+        con.execute("UPDATE users SET daily_hours=? WHERE id=?", (daily_hours, user_id))
 
 
 def get_user(user_id: int) -> dict | None:
@@ -135,6 +172,31 @@ def set_subtask_status(subtask_id: int, done: bool):
 def update_subtask_due(subtask_id: int, new_due: date):
     with connect() as con:
         con.execute("UPDATE subtasks SET planned_due=? WHERE id=?", (new_due.isoformat(), subtask_id))
+
+
+def update_assignment(assignment_id: int, title: str, module: str, deadline: date, subtasks: list[dict]):
+    """Save edits from My Tasks. subtasks: dicts with optional 'id' (existing step) plus title, description,
+    est_hours, planned_due, status, role. Steps missing from the list are deleted."""
+    with connect() as con:
+        con.execute("UPDATE assignments SET title=?, module=?, deadline=? WHERE id=?",
+                    (title, module, deadline.isoformat(), assignment_id))
+        keep = [int(s["id"]) for s in subtasks if s.get("id")]
+        con.execute(f"DELETE FROM subtasks WHERE assignment_id=? AND id NOT IN ({','.join('?' * len(keep)) or 'NULL'})",
+                    (assignment_id, *keep))
+        for i, s in enumerate(subtasks, start=1):
+            due = s["planned_due"].isoformat() if isinstance(s["planned_due"], date) else s["planned_due"]
+            status = s.get("status") or "todo"
+            if s.get("id"):
+                con.execute("UPDATE subtasks SET seq=?, title=?, description=?, est_hours=?, planned_due=?, status=?, "
+                            "completed_at=CASE WHEN ?='done' THEN COALESCE(completed_at, ?) ELSE NULL END, role=? "
+                            "WHERE id=? AND assignment_id=?",
+                            (i, s["title"], s.get("description") or "", float(s["est_hours"]), due, status,
+                             status, date.today().isoformat(), s.get("role"), int(s["id"]), assignment_id))
+            else:
+                con.execute("INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, "
+                            "status, completed_at, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (assignment_id, i, s["title"], s.get("description") or "", float(s["est_hours"]), due,
+                             status, date.today().isoformat() if status == "done" else None, s.get("role")))
 
 
 def delete_assignment(assignment_id: int):

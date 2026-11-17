@@ -9,6 +9,8 @@ from core.ui import RISK_COLORS, current_user, days_text, load_overview, onboard
 user = current_user()
 st.title("📊 Dashboard")
 st.caption(f"Hello {user['username']} — here is where you stand today, {date.today():%A %d %B}.")
+if msg := st.session_state.pop("flash", None):
+    st.success(msg)
 onboarding_nudge(user)
 
 items = load_overview(user)
@@ -28,8 +30,34 @@ high = [a for a in active if a["risk"]["level"] == "High"]
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("Active assignments", len(active))
 m2.metric("Steps completed", f"{done}/{len(all_subs)}")
-m3.metric("Steps due in 7 days", len(due_week), f"{sum(s['est_hours'] for s in due_week):g} h", delta_color="off")
+m3.metric("Steps due in 7 days", len(due_week), help="Unfinished steps whose mini-deadline is within 7 days")
+m3.caption(f"≈ {sum(s['est_hours'] for s in due_week):g} h of work")
 m4.metric("High-risk assignments", len(high))
+
+# ---- Reminders: what needs attention today ----
+today = date.today()
+title_of = {s["id"]: a["title"] for a in active for s in a["subtasks"]}
+todo_steps = [s for a in active for s in a["subtasks"] if s["status"] != "done"]
+overdue = sorted((s for s in todo_steps if date.fromisoformat(s["planned_due"]) < today), key=lambda s: s["planned_due"])
+soon = sorted((s for s in todo_steps if 0 <= (date.fromisoformat(s["planned_due"]) - today).days <= 1),
+              key=lambda s: s["planned_due"])
+if overdue or soon:
+    st.write("")
+    with st.container(border=True):
+        st.markdown("#### 🔔 Needs your attention")
+        for s in overdue[:5]:
+            late = (today - date.fromisoformat(s["planned_due"])).days
+            st.markdown(f"<span style='color:{RISK_COLORS['High']}'>⚠️ Late by {late} day{'s' if late > 1 else ''}</span>"
+                        f" — **{s['title']}** ({title_of[s['id']]}, {s['est_hours']:g} h)", unsafe_allow_html=True)
+        for s in soon[:5]:
+            when = "today" if s["planned_due"] == today.isoformat() else "tomorrow"
+            st.markdown(f"🕒 Due {when} — **{s['title']}** ({title_of[s['id']]}, {s['est_hours']:g} h)")
+        if len(overdue) > 5 or len(soon) > 5:
+            st.caption("More in My Tasks.")
+    if "reminded" not in st.session_state:          # one pop-up per sign-in
+        st.session_state["reminded"] = True
+        st.toast(f"{len(overdue)} late step(s), {len(soon)} due today/tomorrow" if overdue
+                 else f"{len(soon)} step(s) due today or tomorrow", icon="🔔")
 
 st.write("")
 left, right = st.columns([3, 2], gap="large")
@@ -70,8 +98,9 @@ if rows:
     tl.loc[tl["Start"] >= tl["Deadline"], "Start"] = tl["Deadline"] - timedelta(days=1)
     fig = px.timeline(tl, x_start="Start", x_end="Deadline", y="Assignment", color="Risk",
                       color_discrete_map=RISK_COLORS, hover_data=["Progress"])
-    fig.add_vline(x=pd.Timestamp(date.today()).timestamp() * 1000, line_dash="dash", line_color="grey",
-                  annotation_text="today")
+    fig.add_vline(x=pd.Timestamp(date.today()).timestamp() * 1000, line_dash="dash", line_color="grey")
+    fig.add_annotation(x=pd.Timestamp(date.today()), y=1, yref="paper", yanchor="bottom", text="<b>Today</b>",
+                       showarrow=False, font=dict(color="#555", size=12), bgcolor="rgba(255,255,255,0.8)")
     fig.update_yaxes(autorange="reversed", title="")
     fig.update_layout(height=80 + 45 * len(tl), margin=dict(l=10, r=10, t=30, b=10))
     st.plotly_chart(fig, use_container_width=True)

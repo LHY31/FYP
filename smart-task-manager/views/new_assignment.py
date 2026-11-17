@@ -6,7 +6,7 @@ import streamlit as st
 from core import db
 from core.llm import decompose, extract_pdf_text, llm_available
 from core.scheduler import schedule
-from core.templates import TEMPLATES, build_from_template, match_template
+from core.templates import TEMPLATES, assign_roles, build_from_template, match_template
 from core.ui import current_user
 
 user = current_user()
@@ -66,10 +66,8 @@ if go:
             else:
                 if tmpl == AUTO:
                     tmpl = match_template(f"{title} {description} {pdf_text or ''}")
-                subs, source, err = build_from_template(tmpl, hours or None), "template", None
-                for i, s in enumerate(subs):
-                    if roles:
-                        s["role"] = roles[i % len(roles)]
+                subs = assign_roles(build_from_template(tmpl, hours or None), roles)
+                source, err = "template", None
         saved_desc = description.strip()
         if pdf_text:
             saved_desc = (saved_desc + "\n\n" if saved_desc else "") + f"[Guideline PDF: {guideline.name}]"

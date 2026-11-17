@@ -20,6 +20,11 @@ if not items:
 daily = st.slider("How many hours can you study per day?", 1.0, 10.0, float(user.get("daily_hours") or 3), 0.5, format="%.1f h/day",
                   help="Taken from your profile; adjust it to test different scenarios.")
 capacity = daily * 7
+if daily != float(user.get("daily_hours") or 3):
+    if st.button(f"💾 Save {daily:g} h/day as my usual study time",
+                 help="Also used for task risk and the plan warnings."):
+        db.set_daily_hours(user["id"], daily)
+        st.rerun()
 
 load = weekly_load(items, {a["id"]: a["subtasks"] for a in items})
 peaks = find_peaks(load, capacity)

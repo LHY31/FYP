@@ -24,6 +24,9 @@ Next time you only need: `cd` into the folder → `source venv/bin/activate` →
 If `python3` is not found, install Python 3.12 from https://www.python.org/downloads/macos/
 The browser opens at http://localhost:8501. Sign in with any username.
 
+**Passwords:** optional. A new username can set one when signing in; an existing account without a password
+can add one by signing in with a password. After that the password is required. Passwords are stored as salted PBKDF2 hashes.
+
 **Demo data** (for screenshots / viva): `python3 scripts/seed_demo.py`, then sign in as `demo`.
 
 ## Turn on the AI breakdown (optional but recommended)
@@ -54,7 +57,8 @@ scripts/seed_demo.py    demo data
 student_risk = P(High)×1 + P(Medium)×0.5          (from the ML model)
 urgency      = remaining hours ÷ (days left × daily study hours), capped at 1
 behind       = share of steps past their mini-deadline (×2, capped at 1)
-task_risk    = 0.40·student_risk + 0.35·urgency + 0.25·behind   → High ≥ 0.6, Medium ≥ 0.35
+task_part    = 0.60·urgency + 0.40·behind
+task_risk    = 0.20·student_risk + 0.80·task_part   → High ≥ 0.6, Medium ≥ 0.35  (overdue = 1.0)
 priority     = 0.6·task_risk + 0.4·closeness,  closeness = 1 / (1 + days_left/7)
 ```
 

@@ -9,7 +9,7 @@ Groq also works: base url "https://api.groq.com/openai/v1", model e.g. "llama-3.
 import json
 import re
 
-from core.templates import build_from_template, match_template
+from core.templates import assign_roles, build_from_template, match_template
 
 SYSTEM_PROMPT = """You are an academic planning assistant for university students.
 Break the student's assignment into 4-10 concrete, ordered sub-tasks that a student can start immediately.
@@ -84,8 +84,10 @@ def validate_subtasks(data: dict, roles: list[str] | None = None) -> list[dict]:
                "est_hours": round(hours * 2) / 2}
         if roles:
             r = str(it.get("role", "")).strip()
-            row["role"] = r if r in roles else roles[len(clean) % len(roles)]
+            row["role"] = r if r in roles else None
         clean.append(row)
+    if roles and any(r["role"] is None for r in clean):
+        return assign_roles(clean, roles)      # the model skipped or invented roles -> match them ourselves
     return clean
 
 
@@ -125,7 +127,4 @@ def decompose(title: str, description: str, deadline_str: str, roles: list[str] 
 
     name = match_template(f"{title} {description} {guideline_text or ''}")
     subtasks = build_from_template(name, total_hours_hint)
-    if roles:
-        for i, s in enumerate(subtasks):
-            s["role"] = roles[i % len(roles)]
-    return subtasks, "template", error
+    return assign_roles(subtasks, roles or []), "template", error

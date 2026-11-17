@@ -110,7 +110,10 @@ def task_risk(student_probs: dict | None, subtasks: list[dict], deadline: date, 
     behind = sum(1 for s in todo if date.fromisoformat(s["planned_due"]) < today)
     behind_ratio = behind / len(subtasks)
 
-    score = 0.40 * student + 0.35 * urgency + 0.25 * min(behind_ratio * 2, 1.0)
+    # The task itself (time pressure + falling behind) drives the score; the student's ML profile only
+    # nudges it. Otherwise a High-risk student would never see a Low task, and every badge turns amber/red.
+    task_part = 0.60 * urgency + 0.40 * min(behind_ratio * 2, 1.0)
+    score = 0.20 * student + 0.80 * task_part
     if days_left < 0:
         score = 1.0
     level = "High" if score >= 0.6 else "Medium" if score >= 0.35 else "Low"

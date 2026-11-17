@@ -99,3 +99,53 @@ def build_from_template(name: str, total_hours: float | None = None) -> list[dic
     total = total_hours or t["default_hours"]
     return [{"title": title, "description": desc, "est_hours": max(0.5, round(total * share * 2) / 2)}
             for title, desc, share in t["steps"]]
+
+
+# Which kinds of step suit which kind of role. Matched against the role name the user typed.
+ROLE_SKILLS = {
+    ("manager", "lead", "leader", "pm", "coordinator", "scrum"):
+        ["requirement", "brief", "rubric", "scope", "objective", "plan", "outline", "storyline", "review",
+         "submit", "submission", "supervisor", "final check", "understand"],
+    ("developer", "programmer", "engineer", "coder", "backend", "frontend", "dev"):
+        ["implement", "set up", "build", "code", "develop", "feature", "environment", "database", "repository"],
+    ("tester", "qa", "quality"):
+        ["test", "bug", "evaluat", "verify", "check"],
+    ("designer", "ui", "ux", "artist"):
+        ["design", "slide", "sketch", "visual", "ui", "poster", "format"],
+    ("researcher", "analyst", "research"):
+        ["research", "literature", "source", "data", "analys", "survey", "collect", "reference"],
+    ("writer", "editor", "documentation", "documenter"):
+        ["write", "draft", "document", "report", "proofread", "chapter", "revise"],
+    ("presenter", "speaker"):
+        ["rehearse", "present", "q&a", "practise"],
+}
+
+
+def assign_roles(subtasks: list[dict], roles: list[str]) -> list[dict]:
+    """Give each step to the role whose skills match it best, keeping the hours fair.
+
+    A role that already has its fair share of hours does not get another matching step;
+    steps nobody matches go to whoever has the fewest hours so far.
+    """
+    if not roles:
+        return subtasks
+    total = sum(float(s["est_hours"]) for s in subtasks) or 1
+    fair_share = total / len(roles)
+    load = {r: 0.0 for r in roles}
+
+    def skills(role):
+        name = role.lower()
+        return [kw for keys, kws in ROLE_SKILLS.items() if any(k in name.split() or k in name for k in keys)
+                for kw in kws]
+
+    role_skills = {r: skills(r) for r in roles}
+    for s in subtasks:
+        text = f"{s['title']} {s.get('description', '')}".lower()
+        scored = sorted(roles, key=lambda r: (-sum(kw in text for kw in role_skills[r]), load[r]))
+        best = scored[0]
+        matches = sum(kw in text for kw in role_skills[best])
+        if matches == 0 or load[best] >= fair_share:
+            best = min(roles, key=lambda r: load[r])
+        s["role"] = best
+        load[best] += float(s["est_hours"])
+    return subtasks
