@@ -23,7 +23,8 @@ else:
         "Overview": [st.Page("views/dashboard.py", title="Dashboard", icon="📊", default=True)],
         "Plan": [st.Page("views/new_assignment.py", title="New Assignment", icon="➕"),
                  st.Page("views/my_tasks.py", title="My Tasks", icon="✅"),
-                 st.Page("views/workload.py", title="Workload Balancer", icon="⚖️")],
+                 st.Page("views/workload.py", title="Workload Balancer", icon="⚖️"),
+                 st.Page("views/history.py", title="History", icon="📚")],
         "Me": [st.Page("views/onboarding.py", title="My Profile", icon="🧭")],
     }
     pg = st.navigation(pages)

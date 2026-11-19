@@ -149,3 +149,20 @@ def assign_roles(subtasks: list[dict], roles: list[str]) -> list[dict]:
         s["role"] = best
         load[best] += float(s["est_hours"])
     return subtasks
+
+
+# Suggested group roles for each kind of assignment (first role goes to the person creating it).
+ROLE_PRESETS = {
+    "Programming / system project": ["Project Manager", "Developer", "Tester", "UI Designer", "Developer 2"],
+    "Written report / essay": ["Leader", "Researcher", "Writer", "Editor"],
+    "Presentation": ["Leader", "Researcher", "Designer", "Presenter"],
+    "Final year project / thesis": ["Leader", "Researcher", "Developer", "Writer"],
+    "Exam / test revision": ["Leader", "Researcher", "Writer"],
+    "General assignment": ["Leader", "Researcher", "Writer", "Editor"],
+}
+
+
+def suggest_roles(template_name: str, n: int) -> list[str]:
+    """n role names that suit this kind of assignment; extra people become 'Member 2', 'Member 3', ..."""
+    preset = ROLE_PRESETS.get(template_name, ROLE_PRESETS["General assignment"])
+    return [preset[i] if i < len(preset) else f"Member {i + 1}" for i in range(n)]

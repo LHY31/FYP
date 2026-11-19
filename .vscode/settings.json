@@ -1,0 +1,1 @@
+{ "python.defaultInterpreterPath": "${workspaceFolder}/smart-task-manager/venv/bin/python" }

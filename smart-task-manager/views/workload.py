@@ -26,7 +26,7 @@ if daily != float(user.get("daily_hours") or 3):
         db.set_daily_hours(user["id"], daily)
         st.rerun()
 
-load = weekly_load(items, {a["id"]: a["subtasks"] for a in items})
+load = weekly_load(items, {a["id"]: a["mine"] for a in items})  # group work: only my steps
 peaks = find_peaks(load, capacity)
 
 by = load.groupby(["week", "assignment"], as_index=False)["hours"].sum()

@@ -28,13 +28,14 @@ CREATE TABLE IF NOT EXISTS assignments (
     deadline      TEXT NOT NULL,   -- ISO date
     is_group      INTEGER DEFAULT 0,
     source        TEXT,            -- 'llm' or 'template'
-    created_at    TEXT NOT NULL
+    created_at    TEXT NOT NULL,
+    start_date    TEXT             -- ISO date the student starts working (NULL -> created_at)
 );
 CREATE TABLE IF NOT EXISTS roles (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     assignment_id INTEGER NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
     name          TEXT NOT NULL,
-    member        TEXT
+    member        TEXT             -- username of the group member who holds this role
 );
 CREATE TABLE IF NOT EXISTS subtasks (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,6 +66,8 @@ def init_db():
         cols = {r["name"] for r in con.execute("PRAGMA table_info(users)")}
         if "password_hash" not in cols:          # migrate databases created before passwords existed
             con.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
+        if "start_date" not in {r["name"] for r in con.execute("PRAGMA table_info(assignments)")}:
+            con.execute("ALTER TABLE assignments ADD COLUMN start_date TEXT")
 
 
 # ---------------- users ----------------
@@ -123,14 +126,18 @@ def save_profile(user_id: int, answers: dict, risk_level: str, risk_probs: dict,
 
 
 # ---------------- assignments + subtasks ----------------
+def _member(name) -> str:
+    return (name or "").strip().lower()
+
+
 def create_assignment(user_id, title, description, module, deadline: date, is_group, source,
-                      subtasks: list[dict], roles: list[dict] | None = None) -> int:
+                      subtasks: list[dict], roles: list[dict] | None = None, start_date: date | None = None) -> int:
     with connect() as con:
         cur = con.execute(
-            "INSERT INTO assignments (user_id, title, description, module, deadline, is_group, source, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO assignments (user_id, title, description, module, deadline, is_group, source, created_at, "
+            "start_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (user_id, title, description, module, deadline.isoformat(), int(is_group), source,
-             datetime.now().isoformat(timespec="seconds")))
+             datetime.now().isoformat(timespec="seconds"), (start_date or date.today()).isoformat()))
         aid = cur.lastrowid
         for i, s in enumerate(subtasks, start=1):
             con.execute(
@@ -141,14 +148,50 @@ def create_assignment(user_id, title, description, module, deadline: date, is_gr
                  s.get("role")))
         for r in roles or []:
             con.execute("INSERT INTO roles (assignment_id, name, member) VALUES (?, ?, ?)",
-                        (aid, r["name"], r.get("member", "")))
+                        (aid, r["name"], _member(r.get("member"))))
     return aid
 
 
 def list_assignments(user_id: int) -> list[dict]:
+    """Assignments the user created plus group assignments where they are a member.
+    Each row has 'owner' (username of the creator)."""
     with connect() as con:
-        rows = con.execute("SELECT * FROM assignments WHERE user_id=? ORDER BY deadline", (user_id,)).fetchall()
+        rows = con.execute(
+            "SELECT a.*, u.username AS owner FROM assignments a JOIN users u ON u.id = a.user_id "
+            "WHERE a.user_id = ? OR a.id IN (SELECT r.assignment_id FROM roles r "
+            "  WHERE r.member <> '' AND r.member = (SELECT username FROM users WHERE id = ?)) "
+            "ORDER BY a.deadline", (user_id, user_id)).fetchall()
     return [dict(r) for r in rows]
+
+
+def replace_roles(assignment_id: int, roles: list[dict]):
+    with connect() as con:
+        con.execute("DELETE FROM roles WHERE assignment_id=?", (assignment_id,))
+        for r in roles:
+            con.execute("INSERT INTO roles (assignment_id, name, member) VALUES (?, ?, ?)",
+                        (assignment_id, r["name"], _member(r.get("member"))))
+
+
+def past_teammates(user_id: int) -> list[str]:
+    """Usernames the user has been in a group with before (for the quick team picker)."""
+    with connect() as con:
+        rows = con.execute(
+            "SELECT DISTINCT r.member FROM roles r WHERE r.member <> '' "
+            "AND r.member <> (SELECT username FROM users WHERE id = ?) "
+            "AND r.assignment_id IN (SELECT id FROM assignments WHERE user_id = ? UNION "
+            "  SELECT assignment_id FROM roles WHERE member = (SELECT username FROM users WHERE id = ?)) "
+            "ORDER BY r.member", (user_id, user_id, user_id)).fetchall()
+    return [r["member"] for r in rows]
+
+
+def existing_usernames(names: list[str]) -> set[str]:
+    names = [_member(n) for n in names if _member(n)]
+    if not names:
+        return set()
+    with connect() as con:
+        rows = con.execute(f"SELECT username FROM users WHERE username IN ({','.join('?' * len(names))})",
+                           names).fetchall()
+    return {r["username"] for r in rows}
 
 
 def list_subtasks(assignment_id: int) -> list[dict]:
@@ -174,12 +217,15 @@ def update_subtask_due(subtask_id: int, new_due: date):
         con.execute("UPDATE subtasks SET planned_due=? WHERE id=?", (new_due.isoformat(), subtask_id))
 
 
-def update_assignment(assignment_id: int, title: str, module: str, deadline: date, subtasks: list[dict]):
+def update_assignment(assignment_id: int, title: str, module: str, deadline: date, subtasks: list[dict],
+                      start_date: date | None = None):
     """Save edits from My Tasks. subtasks: dicts with optional 'id' (existing step) plus title, description,
     est_hours, planned_due, status, role. Steps missing from the list are deleted."""
     with connect() as con:
-        con.execute("UPDATE assignments SET title=?, module=?, deadline=? WHERE id=?",
-                    (title, module, deadline.isoformat(), assignment_id))
+        con.execute("UPDATE assignments SET title=?, module=?, deadline=?, "
+                    "start_date=COALESCE(?, start_date) WHERE id=?",
+                    (title, module, deadline.isoformat(), start_date.isoformat() if start_date else None,
+                     assignment_id))
         keep = [int(s["id"]) for s in subtasks if s.get("id")]
         con.execute(f"DELETE FROM subtasks WHERE assignment_id=? AND id NOT IN ({','.join('?' * len(keep)) or 'NULL'})",
                     (assignment_id, *keep))

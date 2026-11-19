@@ -5,7 +5,7 @@ import streamlit as st
 
 from core import db
 from core.scheduler import schedule
-from core.ui import badge, current_user, days_text, load_overview, onboarding_nudge
+from core.ui import badge, current_user, days_text, load_overview, onboarding_nudge, start_of
 
 user = current_user()
 st.title("✅ My Tasks")
@@ -29,14 +29,24 @@ def toggle(sid):
 
 
 def edit_form(a):
-    """Edit title / module / deadline / steps of a saved assignment."""
-    roles = [r["name"] for r in db.list_roles(a["id"])]
+    """Edit title / module / dates / team / steps of a saved assignment (creator only)."""
+    roles = [r["name"] for r in a["roles"]]
     with st.form(f"edit_{a['id']}"):
-        c1, c2, c3 = st.columns([2, 1, 1])
+        c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
         title = c1.text_input("Title", a["title"])
         module = c2.text_input("Module", a["module"] or "")
+        start_date = c3.date_input("Assignment date", start_of(a))
         old_deadline = date.fromisoformat(a["deadline"])
-        deadline = c3.date_input("Deadline", old_deadline, min_value=min(old_deadline, date.today()))
+        deadline = c4.date_input("Deadline", old_deadline, min_value=min(old_deadline, date.today()))
+        if a["is_group"]:
+            st.markdown("**👥 Team** — rename roles, add rows, or put a member's username next to a role")
+            team = st.data_editor(
+                pd.DataFrame([{"old": r["name"], "role": r["name"], "member": r["member"] or ""} for r in a["roles"]],
+                             columns=["old", "role", "member"]),
+                column_config={"old": None, "role": st.column_config.TextColumn("Role name", required=True),
+                               "member": st.column_config.TextColumn("Member username")},
+                num_rows="dynamic", hide_index=True, use_container_width=True, key=f"team_{a['id']}")
+            st.caption("New role names can be picked for steps after you save once.")
         df = pd.DataFrame([{"id": s["id"], "done": s["status"] == "done", "title": s["title"],
                             "description": s.get("description") or "", "est_hours": s["est_hours"],
                             "planned_due": date.fromisoformat(s["planned_due"]), "role": s.get("role")}
@@ -68,6 +78,9 @@ def edit_form(a):
         if not title.strip() or edited.empty:
             st.error("The assignment needs a title and at least one step.")
             return
+        if start_date >= deadline:
+            st.error("The assignment date must be before the deadline.")
+            return
         def val(r, k, default=None):
             v = r.get(k)
             return default if v is None or (not isinstance(v, (list, dict)) and pd.isna(v)) else v
@@ -81,11 +94,23 @@ def edit_form(a):
                          "status": "done" if bool(val(r, "done", False)) else "todo",
                          # new rows without a date default to the deadline
                          "planned_due": pd.Timestamp(due).date() if due is not None else deadline})
+        if a["is_group"]:
+            new_roles, renamed = [], {}
+            for t in team.to_dict("records"):
+                name = str(val(t, "role", "")).strip()
+                if not name or name.lower() in {x["name"].lower() for x in new_roles}:
+                    continue
+                new_roles.append({"name": name, "member": str(val(t, "member", "")).strip().lower()})
+                if val(t, "old") and t["old"] != name:
+                    renamed[t["old"]] = name
+            for r in rows:                              # keep steps attached to a renamed role
+                r["role"] = renamed.get(r["role"], r["role"])
+            db.replace_roles(a["id"], new_roles)
         todo = [r for r in rows if r["status"] != "done"]
         if resched and todo:
-            for r, p in zip(todo, schedule(todo, deadline)):
+            for r, p in zip(todo, schedule(todo, deadline, start=max(start_date, date.today()))):
                 r["planned_due"] = p["planned_due"]
-        db.update_assignment(a["id"], title.strip(), module.strip(), deadline, rows)
+        db.update_assignment(a["id"], title.strip(), module.strip(), deadline, rows, start_date=start_date)
         st.session_state[f"editing_{a['id']}"] = False
         st.session_state["flash"] = f"Updated '{title.strip()}'."
         st.rerun()
@@ -99,16 +124,27 @@ for a in items:
         continue
     rank += 1
     subs = a["subtasks"]
-    done = sum(1 for s in subs if s["status"] == "done")
-    header = f"#{rank}  {a['title']}  ·  {days_text(r['days_left'])}  ·  {done}/{len(subs)} steps"
+    mine = a["mine"]
+    done = sum(1 for s in mine if s["status"] == "done")
+    member_of = {x["name"]: x["member"] for x in a["roles"]}
+    header = (f"#{rank}  {a['title']}  ·  {days_text(r['days_left'])}  ·  {done}/{len(mine)} "
+              f"{'of your ' if a['my_roles'] and len(mine) < len(subs) else ''}steps"
+              + ("" if a["is_owner"] else f"  ·  shared by {a['owner']}"))
     with st.expander(header, expanded=(rank <= 2)):
         c1, c2 = st.columns([3, 1])
         with c1:
             st.markdown(badge(r["level"]) + (f"&nbsp; <small>{a['module']}</small>" if a["module"] else "")
-                        + ("&nbsp; <small>👥 group</small>" if a["is_group"] else ""), unsafe_allow_html=True)
-            st.progress(r["progress"], text=f"{r['progress']:.0%} complete · {r['remaining_h']:g} h left")
+                        + ("&nbsp; <small>👥 group</small>" if a["is_group"] else "")
+                        + (f"&nbsp; <small>your role: <b>{', '.join(sorted(a['my_roles']))}</b></small>"
+                           if a["my_roles"] else ""), unsafe_allow_html=True)
+            part = "your part" if a["my_roles"] and len(mine) < len(subs) else "complete"
+            st.progress(r["progress"], text=f"{r['progress']:.0%} {part} · {r['remaining_h']:g} h left")
+            if a["is_group"] and len(mine) < len(subs):
+                team_h = sum(s["est_hours"] for s in subs) or 1
+                team_done = sum(s["est_hours"] for s in subs if s["status"] == "done") / team_h
+                st.caption(f"Whole team: {team_done:.0%} done")
         with c2:
-            st.caption(f"Deadline: {date.fromisoformat(a['deadline']):%a %d %b %Y}")
+            st.caption(f"Start: {start_of(a):%a %d %b %Y}  \nDeadline: {date.fromisoformat(a['deadline']):%a %d %b %Y}")
             if r["level"] != "Done":
                 st.caption(f"Priority score: {a['priority']:.2f}")
 
@@ -133,16 +169,25 @@ for a in items:
             late = s["status"] != "done" and due < today
             label = f"{s['title']}  —  {s['est_hours']:g} h · by {due:%d %b}" + ("  ⚠️ late" if late else "")
             if s.get("role"):
-                label += f"  · 👤 {s['role']}"
+                who = member_of.get(s["role"])
+                if s["role"] in a["my_roles"]:
+                    label = f"**{label}  · 👤 {s['role']} (you)**"
+                else:
+                    label += f"  · 👤 {s['role']}" + (f" ({who})" if who else "")
             st.checkbox(label, value=s["status"] == "done", key=f"chk_{s['id']}",
                         on_change=toggle, args=(s["id"],), help=s.get("description") or None)
 
+        if not a["is_owner"]:
+            st.caption(f"Only {a['owner']} (who created it) can edit or delete this assignment. "
+                       "Anyone in the team can tick steps.")
+            continue
         e1, e2, _ = st.columns([1, 1, 3])
         if e1.button("✏️ Edit", key=f"edit_btn_{a['id']}", use_container_width=True):
             st.session_state[f"editing_{a['id']}"] = True
             st.rerun()
         with e2.popover("🗑️ Delete", use_container_width=True):
-            st.write("This permanently deletes the assignment and its steps.")
+            st.write("This permanently deletes the assignment and its steps"
+                     + (" for the whole team." if a["roles"] and any(x["member"] for x in a["roles"]) else "."))
             if st.button("Yes, delete", key=f"del_{a['id']}", type="primary"):
                 db.delete_assignment(a["id"])
                 st.rerun()

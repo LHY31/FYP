@@ -4,7 +4,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from core.ui import RISK_COLORS, current_user, days_text, load_overview, onboarding_nudge
+from core.ui import RISK_COLORS, current_user, days_text, load_overview, onboarding_nudge, start_of
 
 user = current_user()
 st.title("📊 Dashboard")
@@ -21,7 +21,7 @@ if not items:
         st.switch_page("views/new_assignment.py")
     st.stop()
 
-all_subs = [s for a in items for s in a["subtasks"]]
+all_subs = [s for a in items for s in a["mine"]]  # only my steps in group work
 done = sum(1 for s in all_subs if s["status"] == "done")
 week_end = date.today() + timedelta(days=7)
 due_week = [s for s in all_subs if s["status"] != "done" and date.fromisoformat(s["planned_due"]) <= week_end]
@@ -36,8 +36,8 @@ m4.metric("High-risk assignments", len(high))
 
 # ---- Reminders: what needs attention today ----
 today = date.today()
-title_of = {s["id"]: a["title"] for a in active for s in a["subtasks"]}
-todo_steps = [s for a in active for s in a["subtasks"] if s["status"] != "done"]
+title_of = {s["id"]: a["title"] for a in active for s in a["mine"]}
+todo_steps = [s for a in active for s in a["mine"] if s["status"] != "done"]
 overdue = sorted((s for s in todo_steps if date.fromisoformat(s["planned_due"]) < today), key=lambda s: s["planned_due"])
 soon = sorted((s for s in todo_steps if 0 <= (date.fromisoformat(s["planned_due"]) - today).days <= 1),
               key=lambda s: s["planned_due"])
@@ -68,10 +68,10 @@ with left:
         st.success("All assignments are complete. 🎉")
     for a in active[:3]:
         r = a["risk"]
-        nxt = next((s for s in a["subtasks"] if s["status"] != "done"), None)
+        nxt = next((s for s in a["mine"] if s["status"] != "done"), None)
         c = RISK_COLORS[r["level"]]
         st.markdown(f"<div style='border-left:4px solid {c};padding:6px 12px;margin-bottom:10px'>"
-                    f"<b>{a['title']}</b> — <span style='color:{c}'>{r['level']} risk</span> · {days_text(r['days_left'])}<br>"
+                    f"<b>{a['title']}</b>{'' if a['is_owner'] else ' 👥'} — <span style='color:{c}'>{r['level']} risk</span> · {days_text(r['days_left'])}<br>"
                     f"<small>Next step: {nxt['title'] if nxt else '-'} ({nxt['est_hours']:g} h, by "
                     f"{date.fromisoformat(nxt['planned_due']):%d %b})</small></div>", unsafe_allow_html=True)
     if st.button("Open My Tasks →"):
@@ -90,8 +90,7 @@ with right:
 st.subheader("Deadline timeline")
 rows = []
 for a in active:
-    created = date.fromisoformat(a["created_at"][:10])
-    rows.append({"Assignment": a["title"], "Start": created, "Deadline": date.fromisoformat(a["deadline"]),
+    rows.append({"Assignment": a["title"], "Start": start_of(a), "Deadline": date.fromisoformat(a["deadline"]),
                  "Risk": a["risk"]["level"], "Progress": f"{a['risk']['progress']:.0%}"})
 if rows:
     tl = pd.DataFrame(rows)

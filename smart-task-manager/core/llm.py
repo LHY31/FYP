@@ -7,6 +7,7 @@ Uses any OpenAI-compatible API, configured in .streamlit/secrets.toml:
 Groq also works: base url "https://api.groq.com/openai/v1", model e.g. "llama-3.3-70b-versatile".
 """
 import json
+from datetime import datetime
 import re
 
 from core.templates import assign_roles, build_from_template, match_template
@@ -128,3 +129,98 @@ def decompose(title: str, description: str, deadline_str: str, roles: list[str] 
     name = match_template(f"{title} {description} {guideline_text or ''}")
     subtasks = build_from_template(name, total_hours_hint)
     return assign_roles(subtasks, roles or []), "template", error
+
+
+# ---------------- guideline analysis (fills the New Assignment form) ----------------
+ANALYSE_PROMPT = """You read university assignment guideline documents and pull out the facts a student needs
+to plan the work. Today's date is {today}. Respond with JSON only, in this exact shape:
+{{"title": "short assignment title",
+  "module": "module name or code, or empty",
+  "deadline": "YYYY-MM-DD or empty if not stated",
+  "is_group": true or false,
+  "group_size": number of students per group, or 0 if individual / not stated,
+  "roles": ["role names that suit this assignment, one per group member; empty list if individual"],
+  "total_hours": realistic total hours of work for ONE student (or the whole group if group work), or 0,
+  "summary": "3-6 short sentences: what must be delivered, format/length, key requirements and marking focus"}}
+Rules: copy facts from the document, do not invent a deadline. Keep the summary factual and concise."""
+
+_NUMBER_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
+
+
+def _rule_based_analysis(text: str, filename: str) -> dict:
+    """Fallback when no LLM: pull obvious facts out of the guideline with patterns."""
+    from datetime import date as _date
+    from dateutil import parser as dparser
+
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    low = text.lower()
+
+    # title: the first reasonably short line with letters, else the file name
+    title = next((l for l in lines[:15] if 8 <= len(l) <= 90 and re.search(r"[A-Za-z]{3}", l)
+                  and not re.match(r"(?i)(page|module|lecturer|date|intake)\b", l)), "")
+    title = title or filename.rsplit(".", 1)[0].replace("_", " ")
+
+    m = re.search(r"(?i)module\s*(?:code|name|title)?\s*[:\-]\s*(.+)", text)
+    module = m.group(1).strip()[:60] if m else ""
+    if not module:
+        m = re.search(r"\b([A-Z]{2,5}\d{3,4}[A-Z0-9\-]*)\b", text)
+        module = m.group(1) if m else ""
+
+    deadline = ""
+    for m in re.finditer(r"(?i)(due date|deadline|submission date|submit by|due on|due)\s*[:\-]?\s*(.{0,60})", text):
+        try:
+            d = dparser.parse(m.group(2), fuzzy=True, dayfirst=True, default=datetime(_date.today().year, 1, 1)).date()
+        except (ValueError, OverflowError):
+            continue
+        if d >= _date.today():
+            deadline = d.isoformat()
+            break
+
+    group_hits, indiv_hits = len(re.findall(r"\bgroups?\b|\bteam\b", low)), len(re.findall(r"\bindividual\b", low))
+    is_group = group_hits > indiv_hits and group_hits >= 2
+    size = 0
+    m = re.search(r"(?i)(?:groups?|teams?) of (\d|two|three|four|five|six|seven|eight)\b", text) or \
+        re.search(r"(?i)(\d)\s*(?:members|students)\s*(?:per|in each|in a)\s*(?:group|team)", text)
+    if m:
+        v = m.group(1).lower()
+        size = int(v) if v.isdigit() else _NUMBER_WORDS.get(v, 0)
+        is_group = True
+
+    keys = ("deliverable", "submit", "word", "report", "marks", "requirement", "task", "must", "should",
+            "include", "format", "page", "presentation", "system", "develop")
+    picked = [l for l in lines if l != title and any(k in l.lower() for k in keys) and 25 <= len(l) <= 250][:6]
+    summary = " ".join(picked)[:700]
+    return {"title": title, "module": module, "deadline": deadline, "is_group": is_group, "group_size": size,
+            "roles": [], "total_hours": 0, "summary": summary}
+
+
+def analyse_guideline(text: str, filename: str) -> tuple[dict, str]:
+    """Read the guideline and return (facts, source) where source is 'llm' or 'rules'.
+    facts: title, module, deadline (ISO or ''), is_group, group_size, roles, total_hours, summary."""
+    if llm_available():
+        try:
+            from datetime import date as _date
+            from openai import OpenAI
+            client = OpenAI(api_key=_get_secret("LLM_API_KEY"),
+                            base_url=_get_secret("LLM_BASE_URL",
+                                                 "https://generativelanguage.googleapis.com/v1beta/openai/"),
+                            timeout=45)
+            resp = client.chat.completions.create(
+                model=_get_secret("LLM_MODEL", "gemini-2.5-flash"), temperature=0.1,
+                messages=[{"role": "system", "content": ANALYSE_PROMPT.format(today=_date.today().isoformat())},
+                          {"role": "user", "content": f"File name: {filename}\n\nGuideline:\n\"\"\"\n{text}\n\"\"\""}])
+            data = _extract_json(resp.choices[0].message.content)
+            roles = [str(r).strip()[:40] for r in data.get("roles") or [] if str(r).strip()][:8]
+            facts = {"title": str(data.get("title") or "").strip()[:120],
+                     "module": str(data.get("module") or "").strip()[:60],
+                     "deadline": str(data.get("deadline") or "").strip()[:10],
+                     "is_group": bool(data.get("is_group")),
+                     "group_size": int(data.get("group_size") or 0) if str(data.get("group_size") or 0).isdigit() else 0,
+                     "roles": roles,
+                     "total_hours": float(data.get("total_hours") or 0),
+                     "summary": str(data.get("summary") or "").strip()[:1200]}
+            if facts["title"] or facts["summary"]:
+                return facts, "llm"
+        except Exception:
+            pass
+    return _rule_based_analysis(text, filename), "rules"

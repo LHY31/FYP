@@ -26,14 +26,26 @@ def student_probs(user: dict) -> dict | None:
 
 
 def load_overview(user: dict) -> list[dict]:
-    """All assignments of the user with their sub-tasks, risk and priority, sorted by priority."""
+    """All assignments the user can see (own + group ones they are a member of), sorted by priority.
+
+    For a group assignment where the user holds one or more roles, 'mine' holds only the steps of those
+    roles, and risk / workload are calculated on 'mine'. Otherwise 'mine' is every step.
+    """
     probs = student_probs(user)
     out = []
     for a in db.list_assignments(user["id"]):
         subs = db.list_subtasks(a["id"])
-        r = task_risk(probs, subs, date.fromisoformat(a["deadline"]), user.get("daily_hours") or 3)
-        out.append({**a, "subtasks": subs, "risk": r, "priority": priority(r)})
+        roles = db.list_roles(a["id"])
+        my_roles = {r["name"] for r in roles if r["member"] == user["username"]}
+        mine = [s for s in subs if s.get("role") in my_roles] if my_roles else subs
+        r = task_risk(probs, mine or subs, date.fromisoformat(a["deadline"]), user.get("daily_hours") or 3)
+        out.append({**a, "subtasks": subs, "mine": mine, "roles": roles, "my_roles": my_roles,
+                    "is_owner": a["user_id"] == user["id"], "risk": r, "priority": priority(r)})
     return sorted(out, key=lambda x: x["priority"], reverse=True)
+
+
+def start_of(a: dict) -> date:
+    return date.fromisoformat((a.get("start_date") or a["created_at"])[:10])
 
 
 def days_text(days: int) -> str:
