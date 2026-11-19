@@ -1,6 +1,46 @@
 [theme]
-primaryColor = "#3b6fd8"
-base = "light"
+# Inter from Google Fonts for the whole app (Streamlit loads it from this URL)
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFontSizes = ["1.6rem", "1.2rem", "1.02rem", "0.95rem", "0.9rem", "0.85rem"]
+headingFontWeights = [700, 650, 600, 600, 600, 600]
+baseRadius = "0.65rem"
+buttonRadius = "0.55rem"
+showWidgetBorder = true
+metricValueFontSize = "1.7rem"
+metricValueFontWeight = 700
+
+# Light and dark palettes: the app follows the viewer's system setting (or the choice in the menu).
+[theme.light]
+primaryColor = "#4338CA"
+backgroundColor = "#F6F7F9"
+secondaryBackgroundColor = "#EEF0F4"
+textColor = "#111827"
+borderColor = "#E3E6EB"
+linkColor = "#4338CA"
+redColor = "#DC2626"
+orangeColor = "#D97706"
+greenColor = "#16A34A"
+
+[theme.light.sidebar]
+backgroundColor = "#FFFFFF"
+
+[theme.dark]
+primaryColor = "#818CF8"
+backgroundColor = "#0F1115"
+secondaryBackgroundColor = "#1B1E26"
+textColor = "#E5E7EB"
+borderColor = "#2A2F3A"
+linkColor = "#A5B4FC"
+redColor = "#F87171"
+orangeColor = "#FBBF24"
+greenColor = "#4ADE80"
+
+[theme.dark.sidebar]
+backgroundColor = "#14161C"
 
 [server]
 headless = true
+
+[client]
+# hide the "Deploy" button and the developer menu for normal users
+toolbarMode = "viewer"

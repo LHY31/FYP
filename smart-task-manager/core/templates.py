@@ -1,7 +1,9 @@
 """Rule-based task templates: fallback when the LLM is unavailable, or chosen by the user.
 
-Each step has a share of the total estimated hours.
+Each step has a share of the total estimated hours. When a guideline PDF has a marking scheme, the plan is
+built from its marking components instead (build_from_rubric).
 """
+import re
 
 TEMPLATES = {
     "Written report / essay": {
@@ -166,3 +168,66 @@ def suggest_roles(template_name: str, n: int) -> list[str]:
     """n role names that suit this kind of assignment; extra people become 'Member 2', 'Member 3', ..."""
     preset = ROLE_PRESETS.get(template_name, ROLE_PRESETS["General assignment"])
     return [preset[i] if i < len(preset) else f"Member {i + 1}" for i in range(n)]
+
+
+# ---------------- marking scheme -> plan (rule-based, used when there is no LLM) ----------------
+_MARK_LINE = re.compile(
+    r"^(?P<name>.*?[A-Za-z].*?)\s*[\(\[]?\s*[-–—:=]?\s*(?P<marks>\d{1,3}(?:\.\d+)?)\s*"
+    r"(?:%|marks?|pts|points)\s*[\)\]]?\s*[.;]?$", re.I)
+_IGNORE = re.compile(r"(?i)\b(total|penalt|late|turnitin|similarity|deduct|plagiari|pass mark)")
+_LEAD = re.compile(r"(?i)^\s*(?:[-•*·▪]|\(?[a-z0-9]{1,3}[.)]|part\s+[a-z0-9]+[:.)-]?|section\s+\d+[:.)-]?)\s*")
+_LABEL = re.compile(r"(?i)^(?:marks?|marking(?:\s+(?:scheme|criteria|rubric))?|weight(?:age|ing)?|"
+                    r"assessment(?:\s+criteria)?|breakdown)\s*[:\-–]\s*")
+
+
+def find_marking_components(text: str) -> list[dict]:
+    """Find marking components such as 'Literature review (15 marks)', 'Implementation 25%' or
+    'Evaluation - 20 marks'. Returns [{name, marks}] in document order, or [] unless 2-15 are found."""
+    found, seen = [], set()
+    for raw in (text or "").splitlines():
+        for part in re.split(r"[;,](?![^()]*\))", raw):          # 'Report 40%, System 40%' -> two parts
+            part = part.strip()
+            if not part or len(part) > 120 or _IGNORE.search(part):
+                continue
+            m = _MARK_LINE.match(part)
+            if not m:
+                continue
+            name = _LABEL.sub("", _LEAD.sub("", m.group("name"))).strip(" -–—:=()[].\t")
+            marks = float(m.group("marks"))
+            words = name.split()
+            if not (3 <= len(name) <= 80) or not 0 < marks <= 100 or len(words) > 10 \
+                    or not re.search(r"[A-Za-z]{3}", name) or name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            found.append({"name": name[0].upper() + name[1:], "marks": marks})
+    return found if 2 <= len(found) <= 15 else []
+
+
+def build_from_rubric(components: list[dict], total_hours: float) -> list[dict]:
+    """Plan = read the rubric (~5%) + one step per marking component (~85%, by marks) + review & submit (~10%)."""
+    total_marks = sum(c["marks"] for c in components) or 1
+
+    def h(x):
+        return max(0.5, round(x * 2) / 2)
+
+    steps = [{"title": "Read the guideline and marking rubric",
+              "description": "List every deliverable and what earns the marks for each component.",
+              "est_hours": h(total_hours * 0.05)}]
+    for c in components:
+        share = c["marks"] / total_marks
+        steps.append({"title": f"Complete: {c['name']}"[:120],
+                      "description": f"Worth {c['marks']:g} marks ({share:.0%} of the grade).",
+                      "est_hours": h(total_hours * 0.85 * share)})
+    steps.append({"title": "Review against the rubric, format and submit",
+                  "description": "Tick off every rubric item, fix formatting and references, then submit.",
+                  "est_hours": h(total_hours * 0.10)})
+    return steps
+
+
+def plan_from_guideline(guideline_text: str | None, fallback_template: str, total_hours: float | None):
+    """Rubric-based plan if the guideline has a marking scheme, else the template. Returns (steps, n_components)."""
+    comps = find_marking_components(guideline_text) if guideline_text else []
+    hours = total_hours or TEMPLATES[fallback_template]["default_hours"]
+    if comps:
+        return build_from_rubric(comps, hours), len(comps)
+    return build_from_template(fallback_template, total_hours), 0

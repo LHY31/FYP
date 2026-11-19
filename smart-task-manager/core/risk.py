@@ -102,7 +102,7 @@ def task_risk(student_probs: dict | None, subtasks: list[dict], deadline: date, 
 
     if not todo:
         return {"score": 0.0, "level": "Done", "days_left": days_left, "remaining_h": 0,
-                "progress": 1.0, "urgency": 0.0, "behind": 0, "student": 0.0}
+                "progress": 1.0, "urgency": 0.0, "behind": 0, "student": 0.0, "parts": {}}
 
     student = (student_probs or {}).get("High", 0.33) * 1.0 + (student_probs or {}).get("Medium", 0.33) * 0.5
     available_h = max(days_left, 0) * max(daily_hours, 0.5)
@@ -110,14 +110,16 @@ def task_risk(student_probs: dict | None, subtasks: list[dict], deadline: date, 
     behind = sum(1 for s in todo if date.fromisoformat(s["planned_due"]) < today)
     behind_ratio = behind / len(subtasks)
 
-    # The task itself (time pressure + falling behind) drives the score; the student's ML profile only
-    # nudges it. Otherwise a High-risk student would never see a Low task, and every badge turns amber/red.
-    task_part = 0.60 * urgency + 0.40 * min(behind_ratio * 2, 1.0)
-    score = 0.20 * student + 0.80 * task_part
+    # The ML study-habit prediction is the biggest single factor (core of the system); the task's own
+    # time pressure and progress adjust it.
+    behind_part = min(behind_ratio * 2, 1.0)
+    parts = {"student": 0.40 * student, "urgency": 0.35 * urgency, "behind": 0.25 * behind_part}
+    score = sum(parts.values())
     if days_left < 0:
         score = 1.0
     level = "High" if score >= 0.6 else "Medium" if score >= 0.35 else "Low"
     return {"score": round(score, 3), "level": level, "days_left": days_left, "remaining_h": remaining_h,
+            "parts": {k: round(v, 3) for k, v in parts.items()},
             "progress": progress, "urgency": urgency, "behind": behind, "student": student}
 
 

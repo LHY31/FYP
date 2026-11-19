@@ -49,6 +49,17 @@ CREATE TABLE IF NOT EXISTS subtasks (
     completed_at  TEXT,            -- ISO date; compared with planned_due -> future real risk label
     role          TEXT
 );
+CREATE TABLE IF NOT EXISTS sus_responses (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at    TEXT NOT NULL,
+    q1 INTEGER NOT NULL, q2 INTEGER NOT NULL, q3 INTEGER NOT NULL, q4 INTEGER NOT NULL, q5 INTEGER NOT NULL,
+    q6 INTEGER NOT NULL, q7 INTEGER NOT NULL, q8 INTEGER NOT NULL, q9 INTEGER NOT NULL, q10 INTEGER NOT NULL,
+    score         REAL NOT NULL,   -- 0-100 SUS score
+    programme     TEXT,
+    year          TEXT,
+    comment       TEXT
+);
 """
 
 
@@ -248,3 +259,23 @@ def update_assignment(assignment_id: int, title: str, module: str, deadline: dat
 def delete_assignment(assignment_id: int):
     with connect() as con:
         con.execute("DELETE FROM assignments WHERE id=?", (assignment_id,))
+
+
+# ---------------- SUS feedback ----------------
+def save_sus(user_id: int, answers: list[int], score: float, programme: str, year: str, comment: str) -> int:
+    """Store one SUS submission (a user may submit more than once; every submission is kept)."""
+    cols = ", ".join(f"q{i}" for i in range(1, 11))
+    with connect() as con:
+        cur = con.execute(
+            f"INSERT INTO sus_responses (user_id, created_at, {cols}, score, programme, year, comment) "
+            f"VALUES (?, ?, {', '.join('?' * 10)}, ?, ?, ?, ?)",
+            (user_id, datetime.now().isoformat(timespec="seconds"), *[int(a) for a in answers], float(score),
+             programme, year, comment))
+    return cur.lastrowid
+
+
+def list_sus() -> list[dict]:
+    with connect() as con:
+        rows = con.execute("SELECT s.*, u.username FROM sus_responses s JOIN users u ON u.id = s.user_id "
+                           "ORDER BY s.created_at").fetchall()
+    return [dict(r) for r in rows]

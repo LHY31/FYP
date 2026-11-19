@@ -4,15 +4,14 @@ import streamlit as st
 
 from core import db
 from core.risk import QUESTIONS, load_model, predict_student_risk
-from core.ui import RISK_COLORS, current_user
+from core.ui import chip, current_user, html, page_header, risk_color
 
 user = current_user()
 _, meta = load_model()
 saved = json.loads(user["profile_json"]) if user.get("profile_json") else {}
 
-st.title("🧭 My Profile")
-st.write("Answer honestly — there are no right answers. The model uses these 15 study habits to predict how likely "
-         "you are to fall behind on deadlines. It takes about 1 minute.")
+page_header("My profile", "Answer honestly — there are no right answers. The model uses these 15 study habits to "
+                          "predict how likely you are to fall behind on deadlines. It takes about 1 minute.")
 
 SLIDER_1_10 = {"procrastination_index", "consistency_score", "focus_score", "motivation_level",
                "revision_efficiency", "burnout_risk", "stress_level", "financial_stress"}
@@ -38,7 +37,8 @@ with st.form("profile"):
                 else:
                     answers[f] = st.slider(f"{q} ({unit})", float(lo), float(hi), round(float(default) * 2) / 2, step=0.5,
                                            format="%.1f h")
-    submitted = st.form_submit_button("Save and predict my risk", type="primary", use_container_width=True)
+    submitted = st.form_submit_button("Save and predict my risk", icon=":material/psychology:", type="primary",
+                                      use_container_width=True)
 
 if submitted:
     result = predict_student_risk(answers)
@@ -49,25 +49,26 @@ if submitted:
 
 result = st.session_state.get("last_prediction") or (predict_student_risk(saved) if saved else None)
 if result:
-    st.divider()
+    st.write("")
     level = result["risk_level"]
-    c = RISK_COLORS[level]
-    st.markdown(f"### Your predicted deadline risk: <span style='color:{c}'>{level}</span>", unsafe_allow_html=True)
-    p = result["probabilities"]
-    m1, m2, m3 = st.columns(3)
-    m1.metric("High risk", f"{p['High']:.0%}")
-    m2.metric("Medium risk", f"{p['Medium']:.0%}")
-    m3.metric("Low risk", f"{p['Low']:.0%}")
+    with st.container(border=True):
+        html(f"<div class='stm-section'><span>Your predicted deadline risk</span>"
+             f"{chip(level + ' risk', risk_color(level), size='0.85rem')}</div>")
+        p = result["probabilities"]
+        m = st.columns(3)
+        for col, lvl in zip(m, ("High", "Medium", "Low")):
+            with col.container(border=True):
+                st.metric(f"{lvl} risk", f"{p[lvl]:.0%}")
 
-    f1, f2 = st.columns(2, gap="large")
-    with f1:
-        st.markdown("**What increases your risk**")
-        for name, _ in result["factors"]["raise"] or [("Nothing stands out", 0)]:
-            st.markdown(f"🔺 {name.capitalize()}")
-    with f2:
-        st.markdown("**What protects you**")
-        for name, _ in result["factors"]["lower"] or [("Nothing stands out", 0)]:
-            st.markdown(f"🟢 {name.capitalize()}")
+        f1, f2 = st.columns(2, gap="large")
+        with f1:
+            st.markdown("**What increases your risk**")
+            for name, _ in result["factors"]["raise"] or [("Nothing stands out", 0)]:
+                st.markdown(f":red[:material/trending_up:] {name.capitalize()}")
+        with f2:
+            st.markdown("**What protects you**")
+            for name, _ in result["factors"]["lower"] or [("Nothing stands out", 0)]:
+                st.markdown(f":green[:material/shield:] {name.capitalize()}")
     st.caption("How this works: a Logistic Regression model trained on 3,000 student profiles (test accuracy "
                f"{meta['test_metrics']['Accuracy']:.0%}). It is a planning aid, not a diagnosis. Your risk is combined "
                "with each assignment's workload and time left to rank your tasks.")

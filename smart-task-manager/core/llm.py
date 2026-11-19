@@ -10,7 +10,7 @@ import json
 from datetime import datetime
 import re
 
-from core.templates import assign_roles, build_from_template, match_template
+from core.templates import assign_roles, match_template, plan_from_guideline
 
 SYSTEM_PROMPT = """You are an academic planning assistant for university students.
 Break the student's assignment into 4-10 concrete, ordered sub-tasks that a student can start immediately.
@@ -127,8 +127,8 @@ def decompose(title: str, description: str, deadline_str: str, roles: list[str] 
         error = "No LLM API key configured"
 
     name = match_template(f"{title} {description} {guideline_text or ''}")
-    subtasks = build_from_template(name, total_hours_hint)
-    return assign_roles(subtasks, roles or []), "template", error
+    subtasks, n_components = plan_from_guideline(guideline_text, name, total_hours_hint)
+    return assign_roles(subtasks, roles or []), ("rubric" if n_components else "template"), error
 
 
 # ---------------- guideline analysis (fills the New Assignment form) ----------------
@@ -144,6 +144,39 @@ to plan the work. Today's date is {today}. Respond with JSON only, in this exact
   "summary": "3-6 short sentences: what must be delivered, format/length, key requirements and marking focus"}}
 Rules: copy facts from the document, do not invent a deadline. Keep the summary factual and concise."""
 
+# cover-page boilerplate that is never the assignment title
+_BOILERPLATE = re.compile(
+    r"(?i)\b(universit(y|i)|college|institute|polytechnic|faculty|school of|department|centre for|"
+    r"lecturer|tutor|supervisor|intake|student\s*(id|name|no|number)|tp\s?\d{5,}|hand[\s-]?out|"
+    r"submission|due date|deadline|date of|issued|page\s+\d|copyright|all rights|confidential|"
+    r"duration|weightage|word count|instructions?)\b")
+_TITLE_WORDS = re.compile(r"(?i)\b(assignment|project|report|coursework|case study|essay|proposal|"
+                          r"presentation|portfolio|lab(oratory)? (work|sheet)|individual|group work|dissertation)\b")
+_MODULE_CODE = re.compile(r"\b[A-Z]{2,5}\d{3,4}[A-Z0-9\-]*\b")
+
+
+def _guess_title(lines: list[str], filename: str) -> str:
+    """Pick the assignment title from the first lines of the guideline, skipping cover-page boilerplate.
+    1) a heading-like line with words such as 'assignment', 'project', 'report';
+    2) otherwise the module line (e.g. 'CT108-3-3 Data Science' or 'Module: Data Science');
+    3) otherwise the file name."""
+    head = lines[:30]
+
+    def heading_like(l):
+        return (6 <= len(l) <= 110 and len(l.split()) <= 16 and not l.endswith(".")
+                and re.search(r"[A-Za-z]{3}", l) and not _BOILERPLATE.search(l))
+
+    for l in head:
+        if heading_like(l) and _TITLE_WORDS.search(l):
+            return l.strip(" :-–")
+    for l in head:
+        if _MODULE_CODE.search(l) or re.match(r"(?i)module\b", l):
+            name = re.sub(r"(?i)^module\s*(code|name|title)?\s*[:\-–]\s*", "", l).strip(" :-–")
+            if re.search(r"[A-Za-z]{3}", _MODULE_CODE.sub("", name)):     # has a name, not only a code
+                return name
+    return filename.rsplit(".", 1)[0].replace("_", " ").replace("-", " ").strip()
+
+
 _NUMBER_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
 
 
@@ -155,10 +188,7 @@ def _rule_based_analysis(text: str, filename: str) -> dict:
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     low = text.lower()
 
-    # title: the first reasonably short line with letters, else the file name
-    title = next((l for l in lines[:15] if 8 <= len(l) <= 90 and re.search(r"[A-Za-z]{3}", l)
-                  and not re.match(r"(?i)(page|module|lecturer|date|intake)\b", l)), "")
-    title = title or filename.rsplit(".", 1)[0].replace("_", " ")
+    title = _guess_title(lines, filename)
 
     m = re.search(r"(?i)module\s*(?:code|name|title)?\s*[:\-]\s*(.+)", text)
     module = m.group(1).strip()[:60] if m else ""

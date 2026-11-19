@@ -10,6 +10,8 @@ A web-based smart task manager that uses machine learning and an LLM to help stu
 | My Tasks | Assignments ranked by priority (risk + deadline closeness), tick steps done, shows *why* a task is risky | FR: Prioritisation, persistent storage |
 | Dashboard | KPIs, focus list, risk overview, deadline timeline, progress | FR: Progress & deadline dashboard |
 | Workload Balancer | Weekly hours across all assignments vs your capacity, finds overloaded weeks, suggests starting lighter assignments early (one-click apply) | FR: Multi-task workload balancing |
+| History | Previous assignments: completed on time / late / missed, per-step planned vs actual dates, search and filters, reuse an old plan | FR: Persistent storage, progress tracking |
+| Feedback | In-app System Usability Scale (10 statements, 1-5) with optional programme / year / comment; shows the tester their 0-100 score. Admins (`ADMIN_USERS`) see the results: mean / median / min / max, grade band, histogram, per-item averages and a CSV download | Objective 4: Usability evaluation (SUS) |
 
 ## Run it on your Mac
 Open **Terminal** (Cmd + Space → type "Terminal"), then:
@@ -42,12 +44,13 @@ Without a key the app still works — it uses the rule-based templates (this is 
 ```
 app.py                  entry point + navigation
 views/                  one file per page
-core/db.py              SQLite (users, assignments, subtasks, roles)
+core/db.py              SQLite (users, assignments, subtasks, roles, sus_responses)
 core/llm.py             LLM prompt, JSON validation, fallback to templates
 core/templates.py       rule-based task templates
 core/scheduler.py       mini-deadline scheduling
 core/risk.py            ML model loading, student risk, task risk, priority
 core/workload.py        weekly load, peak detection, suggestions
+core/sus.py             SUS statements, scoring (odd: score-1, even: 5-score, ×2.5) and grade bands
 models/                 risk_model.joblib + risk_model_meta.json (from the notebook)
 scripts/seed_demo.py    demo data
 ```
@@ -57,10 +60,13 @@ scripts/seed_demo.py    demo data
 student_risk = P(High)×1 + P(Medium)×0.5          (from the ML model)
 urgency      = remaining hours ÷ (days left × daily study hours), capped at 1
 behind       = share of steps past their mini-deadline (×2, capped at 1)
-task_part    = 0.60·urgency + 0.40·behind
-task_risk    = 0.20·student_risk + 0.80·task_part   → High ≥ 0.6, Medium ≥ 0.35  (overdue = 1.0)
+task_risk    = 0.40·student_risk + 0.35·urgency + 0.25·behind   → High ≥ 0.6, Medium ≥ 0.35
+               (an assignment past its deadline is always 1.0)
 priority     = 0.6·task_risk + 0.4·closeness,  closeness = 1 / (1 + days_left/7)
 ```
+The ML prediction has the largest single weight, so the model's output directly shapes how every task is
+ranked. For group work, urgency and behind are calculated on the user's own steps only (the steps of their role).
+My Tasks shows the "Why:" for each Medium/High task, listing the factors in order of how much they add.
 
 ## Deploy to Streamlit Community Cloud
 1. Push this folder to a GitHub repository (secrets.toml is excluded automatically).

@@ -1,24 +1,53 @@
 import streamlit as st
 
 from core import db
+from core.ui import colors, html, icon, is_dark
 
-left, mid, right = st.columns([1, 2, 1])
-with mid:
-    st.title("✅ Smart Task Manager")
-    st.markdown("##### Plan big assignments in minutes, see which ones are at risk, and spread your workload.")
-    st.write("")
-    c1, c2, c3 = st.columns(3)
-    c1.markdown("**🧩 Auto breakdown**  \nDescribe an assignment and AI splits it into steps with mini-deadlines.")
-    c2.markdown("**🎯 Deadline risk**  \nA machine-learning model flags the tasks you're likely to fall behind on.")
-    c3.markdown("**⚖️ Workload balance**  \nSpots weeks with too many deadlines and tells you what to start early.")
-    st.write("")
-    with st.form("login"):
+c = colors()
+# subtle light gradient behind the sign-in page only
+gradient = ("linear-gradient(135deg, #1E1B4B 0%, #0F1115 45%, #0B2530 100%)" if is_dark()
+            else "linear-gradient(135deg, #EEF2FF 0%, #F6F7F9 45%, #ECFEFF 100%)")
+html(f"<style>[data-testid='stApp'] {{background: {gradient};}}"
+     f"[data-testid='stHeader'] {{background: transparent;}}</style>")
+
+FEATURES = [
+    ("account_tree", "Auto breakdown",
+     "Upload the brief — it is split into steps with hours and mini-deadlines."),
+    ("monitoring", "Deadline risk",
+     "A machine-learning model flags the assignments you are likely to fall behind on."),
+    ("balance", "Workload balance",
+     "Spots weeks with too much work and tells you what to start early."),
+]
+
+st.write("")
+left, right = st.columns([1.15, 1], gap="large", vertical_alignment="center")
+with left:
+    html(f"<div style='display:flex;gap:10px;align-items:center;margin-bottom:22px'>"
+         f"<span style='width:38px;height:38px;border-radius:10px;background:{c['primary']};display:inline-flex;"
+         f"align-items:center;justify-content:center;color:#fff'>{icon('check', '#fff', '1.5rem')}</span>"
+         f"<span style='font-weight:700;font-size:1.05rem'>Smart Task Manager</span></div>"
+         f"<div style='font-size:2rem;font-weight:750;letter-spacing:-0.03em;line-height:1.15'>"
+         f"Plan big assignments in minutes.</div>"
+         f"<div class='stm-subtitle' style='font-size:1rem;margin:10px 0 26px'>See which ones are at risk, and "
+         f"spread your workload before the deadlines pile up.</div>"
+         + "".join(f"<div style='display:flex;gap:14px;align-items:flex-start;margin-bottom:18px'>"
+                   f"<span style='min-width:38px;height:38px;border-radius:10px;background:{c['primary']}1a;"
+                   f"display:inline-flex;align-items:center;justify-content:center'>"
+                   f"{icon(ic, c['primary'], '1.3rem')}</span>"
+                   f"<div><div style='font-weight:650'>{t}</div><div class='stm-muted' style='font-size:0.88rem'>"
+                   f"{d}</div></div></div>" for ic, t, d in FEATURES))
+
+with right.container(border=True):
+    html("<div style='font-weight:700;font-size:1.2rem;margin-top:4px'>Sign in</div>"
+         "<div class='stm-muted' style='margin-bottom:6px'>New here? Just pick a username to create your account.</div>")
+    with st.form("login", border=False):
         username = st.text_input("Username", placeholder="e.g. hongyu")
         password = st.text_input("Password (optional)", type="password",
                                  help="New user: choose a password to protect your tasks, or leave it empty. "
                                       "Existing user: enter your password if you set one.")
         st.caption("Your username keeps your tasks separate. Set a password so nobody else can open them.")
-        if st.form_submit_button("Continue", type="primary", use_container_width=True):
+        if st.form_submit_button("Continue", icon=":material/arrow_forward:", type="primary",
+                                 use_container_width=True):
             name = username.strip()
             if len(name) < 2:
                 st.error("Please enter at least 2 characters.")

@@ -5,12 +5,11 @@ import pandas as pd
 import streamlit as st
 
 from core.templates import match_template
-from core.ui import RISK_COLORS, current_user, load_overview, start_of
+from core.ui import chip, current_user, empty_state, html, load_overview, module_badge, page_header, risk_color, start_of
 
 user = current_user()
-st.title("📚 History")
-st.write("Your previous assignments — what you finished, whether it was on time, and how long it took. "
-         "Reuse an old plan to start a similar assignment in one click.")
+page_header("History", "Your previous assignments — what you finished, whether it was on time, and how long it "
+                       "took. Reuse an old plan to start a similar assignment in one click.")
 
 today = date.today()
 
@@ -39,7 +38,9 @@ for a in load_overview(user):
 past.sort(key=lambda a: a["info"]["finished"] or a["info"]["deadline"], reverse=True)
 
 if not past:
-    st.info("No previous assignments yet. Finished assignments, and ones whose deadline has passed, show up here.")
+    empty_state("history", "No previous assignments yet",
+                "Finished assignments, and ones whose deadline has passed, will show up here.",
+                ("Open My tasks", "views/my_tasks.py", ":material/checklist:"))
     st.stop()
 
 # ---------------- summary ----------------
@@ -47,8 +48,8 @@ completed = [a for a in past if a["info"]["status"].startswith("Completed")]
 on_time = [a for a in completed if a["info"]["status"] == "Completed on time"]
 steps_done = sum(a["info"]["done"] for a in past)
 steps_on_time = sum(a["info"]["on_time_steps"] for a in past)
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Completed", f"{len(completed)}/{len(past)}")
+m1, m2, m3, m4 = (col.container(border=True) for col in st.columns(4))
+m1.metric("Completed", f"{len(completed)} / {len(past)}")
 m2.metric("Finished on time", f"{len(on_time) / len(completed):.0%}" if completed else "–",
           help="Completed assignments whose last step was ticked on or before the deadline")
 m3.metric("Steps on schedule", f"{steps_on_time / steps_done:.0%}" if steps_done else "–",
@@ -69,9 +70,10 @@ shown = [a for a in past
          and (status == "All" or a["info"]["status"] == status)]
 st.caption(f"Showing {len(shown)} of {len(past)} previous assignment(s).")
 
-STATUS_COLOR = {"Completed on time": RISK_COLORS["Low"], "Completed late": RISK_COLORS["Medium"],
-                "Missed (unfinished)": RISK_COLORS["High"]}
-STATUS_ICON = {"Completed on time": "✅", "Completed late": "🕒", "Missed (unfinished)": "❌"}
+STATUS_COLOR = {"Completed on time": risk_color("Low"), "Completed late": risk_color("Medium"),
+                "Missed (unfinished)": risk_color("High")}
+STATUS_ICON = {"Completed on time": ":material/check_circle:", "Completed late": ":material/schedule:",
+               "Missed (unfinished)": ":material/cancel:"}
 
 
 def reuse_plan(a: dict):
@@ -94,25 +96,28 @@ def reuse_plan(a: dict):
 for a in shown:
     info = a["info"]
     c = STATUS_COLOR[info["status"]]
-    header = (f"{STATUS_ICON[info['status']]}  {a['title']}  ·  {info['status'].lower()}  ·  "
-              f"due {info['deadline']:%d %b %Y}")
-    with st.expander(header):
-        tags = [f"<span style='color:{c};font-weight:600'>{info['status']}</span>"]
+    header = (f"{a['title']}  ·  {info['status'].lower()}  ·  due {info['deadline']:%d %b %Y}"
+              + (f"  ·  {a['module']}" if a["module"] else ""))
+    with st.expander(header, icon=STATUS_ICON[info["status"]]):
+        tags = [chip(info["status"], c)]
         if a["module"]:
-            tags.append(a["module"])
+            tags.append(module_badge(a["module"]))
         if a["is_group"]:
-            tags.append("👥 group" + ("" if a["is_owner"] else f" · shared by {a['owner']}"))
+            tags.append("Group" + ("" if a["is_owner"] else f" · shared by {a['owner']}"))
         st.markdown(" &nbsp;·&nbsp; ".join(tags), unsafe_allow_html=True)
 
-        k1, k2, k3, k4 = st.columns(4)
+        k1, k2, k3, k4 = (col.container(border=True) for col in st.columns(4))
         k1.metric("Steps done", f"{info['done']}/{info['total']}")
         k2.metric("Hours done", f"{info['hours']:g} h")
         k3.metric("Started", f"{start_of(a):%d %b}")
         if info["finished"]:
             diff = (info["deadline"] - info["finished"]).days
-            k4.metric("Finished", f"{info['finished']:%d %b}",
-                      f"{diff} day(s) early" if diff > 0 else "on the deadline" if diff == 0
-                      else f"{-diff} day(s) late", delta_color="normal" if diff >= 0 else "inverse")
+            k4.metric("Finished", f"{info['finished']:%d %b}")
+            # plain coloured note instead of a metric delta (a delta arrow reads like "increase")
+            note = (f"{diff} day{'s' if diff != 1 else ''} early" if diff > 0 else "on the deadline" if diff == 0
+                    else f"{-diff} day{'s' if diff != -1 else ''} late")
+            k4.markdown(f"<span style='color:{risk_color('Low') if diff >= 0 else risk_color('High')};"
+                        f"font-size:0.9rem;font-weight:600'>{note}</span>", unsafe_allow_html=True)
         else:
             k4.metric("Finished", "–")
 
@@ -123,17 +128,17 @@ for a in shown:
             got = date.fromisoformat(s["completed_at"]) if s.get("completed_at") else None
             row = {"Step": s["title"], "Hours": s["est_hours"], "Planned": f"{due:%d %b}",
                    "Done on": f"{got:%d %b}" if got else "not done",
-                   "Result": ("✅ on time" if got <= due else f"🕒 {(got - due).days} day(s) late") if got else "❌"}
+                   "Result": ("on time" if got <= due else f"{(got - due).days} day(s) late") if got else "not done"}
             if a["roles"]:
                 who = member_of.get(s.get("role"))
                 row["Role"] = (s.get("role") or "") + (f" ({who})" if who else "")
             rows.append(row)
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
         if a.get("description"):
-            with st.popover("📝 Description"):
+            with st.popover("Description", icon=":material/notes:"):
                 st.write(a["description"])
 
-        if st.button("♻️ Reuse this plan for a new assignment", key=f"reuse_{a['id']}",
+        if st.button("Reuse this plan for a new assignment", icon=":material/replay:", key=f"reuse_{a['id']}",
                      help="Copies the steps, hours and team into New Assignment with new dates. "
                           "You can edit everything before saving."):
             reuse_plan(a)
