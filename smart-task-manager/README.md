@@ -10,6 +10,7 @@ A web-based smart task manager that uses machine learning and an LLM to help stu
 | My Tasks | Assignments ranked by priority (risk + deadline closeness), tick steps done, shows *why* a task is risky | FR: Prioritisation, persistent storage |
 | Dashboard | KPIs, focus list, risk overview, deadline timeline, progress | FR: Progress & deadline dashboard |
 | Workload Balancer | Weekly hours across all assignments vs your capacity, finds overloaded weeks, suggests starting lighter assignments early (one-click apply) | FR: Multi-task workload balancing |
+| Team | Group work: join code, member roles, step status + review, hand-offs, comments, notifications, team progress and activity feed (no personal risk data) | Collaboration |
 | History | Previous assignments: completed on time / late / missed, per-step planned vs actual dates, search and filters, reuse an old plan | FR: Persistent storage, progress tracking |
 | Feedback | In-app System Usability Scale (10 statements, 1-5) with optional programme / year / comment; shows the tester their 0-100 score. Admins (`ADMIN_USERS`) see the results: mean / median / min / max, grade band, histogram, per-item averages and a CSV download | Objective 4: Usability evaluation (SUS) |
 
@@ -64,7 +65,12 @@ The plan badge shows which model made it, e.g. "Planned by AI · gemini-2.5-flas
 ```
 app.py                  entry point + navigation
 views/                  one file per page
-core/db.py              SQLite (users, assignments, subtasks, roles, sus_responses)
+core/db.py              SQLite or Postgres (users, assignments, subtasks, roles, comments, notifications,
+                        activity, sus_responses)
+core/collab.py          group work: status + review, dependencies, comments, notifications, join codes, team view
+core/meetings.py        automatic group meetings: triggers, slot scoring, agenda, RSVP, action items, .ics
+core/semester.py        teaching weeks <-> dates
+core/clock.py           "today" in the student's time zone
 core/llm.py             LLM prompts, model fallback chain, JSON validation, fallback to templates
 core/templates.py       rule-based task templates
 core/scheduler.py       mini-deadline scheduling
@@ -129,3 +135,72 @@ The deadline from a guideline is chosen in this order (`finish_deadline()` in co
 The AI returns `deadline` (only a date written in the brief) and `deadline_week`; an AI date that does not appear
 in the text is ignored, so a date is never invented. Saved assignments keep `deadline_source`; a deadline that was
 only estimated is labelled "estimated" in My tasks and on the Dashboard until it is changed.
+
+## Group work: leader, join code, review, hand-offs
+- **Leader and members.** The creator of a group assignment is its leader. Saving it creates a 6-character **join
+  code** (and a link `?join=CODE`), shown on the Saved screen and the **Team** page. Members use **Join a group**
+  in the sidebar and pick an open role; the assignment then appears in their tasks. The leader can give a role to
+  someone else or remove a member (Team → Manage members). Typing usernames next to roles still works too.
+- **Step status.** To do → In progress → Ready for review → Done, plus **Blocked** (a reason is required). In group
+  work a member's "Done" goes to *Ready for review*; the reviewer (the leader, or a member the leader picks)
+  **Approves** (→ Done, `completed_at` is kept for History and the ML data) or **Requests changes** with a
+  comment. Ticking a step in the Dashboard week strip follows the same rules.
+- **Dependencies (hand-offs).** A step can wait for other steps ("After" column in the plan review and in Edit).
+  Only **real hand-offs** are created (`infer_dependencies()` in core/templates.py): (a) between phases — the first
+  steps of a phase wait for the key outputs of the previous one (ERD, outline, brief…, otherwise its final steps);
+  (b) stated prerequisites — tables after the ERD, select after research, draft → revise → submit, integration
+  after everyone's parts. Steps of the same phase that can run in parallel never wait for each other, and links
+  that are already implied are dropped. A one-off migration removed old in-phase chains from saved assignments.
+  The **scheduler** is dependency-aware: in topological order every step is due strictly after the steps it
+  waits for, still inside the buffer before the deadline. When a prerequisite is Done the next owner is notified
+  "You can start …".
+- **Comments** under every step, with `@username` mentions and links (no file uploads).
+- **Notifications** (bell in the sidebar, refreshed every 30 s with `st.fragment(run_every=30)`): step assigned to
+  you, you can start, review requested, changes requested, comment / mention, due tomorrow, overdue.
+- **Team page.** Progress vs time used (on track / behind), per member: role, steps done, hours done / left, late,
+  blocked, in review, last activity; blocked and overdue steps with **Reassign** and **Comment**; the activity
+  feed. Members see a read-only version. **Privacy:** it never shows another member's ML risk or profile answers —
+  only step-level progress, lateness and workload.
+
+Data model additions (SQLite and Postgres): `assignments.join_code`, `assignments.reviewer`;
+`subtasks.status` (todo / in_progress / review / done / blocked), `subtasks.blocked_reason`, `subtasks.depends_on`
+(ids), `subtasks.updated_at`; new tables `comments`, `notifications` (with `dedupe_key` so reminders are sent
+once) and `activity`. The logic is in `core/collab.py`.
+
+Demo: `python3 scripts/seed_demo.py` creates the group "Mobile app group project" with **demo** (leader),
+**alex** (Developer) and **sam** (UI Designer) — one step waiting for review, one blocked, comments and
+notifications. Sign in as each to see the three views.
+
+## Automatic group meetings
+- **Availability.** My profile has a weekly grid (Mon–Sun × Morning 10:00 / Afternoon 14:00 / Evening 20:00);
+  each user ticks when they are usually free (`users.availability`).
+- **When a meeting is suggested** (checked whenever a step changes and once per page load): every step of a phase
+  is Done → *Phase review: <phase>* (only for the latest finished phase); a step Blocked for more than 2 days or
+  2+ steps overdue → *Catch-up meeting*; 4 days before the deadline → *Final check before submission*. No second
+  meeting of the same kind is suggested within 3 days. The leader gets a notification.
+- **Slots.** The next 7 days × 3 parts of the day are scored by how many members are free; days when a member has
+  another assignment due are skipped; ties go to the earlier slot. The top 3 are shown with who can attend
+  (and who has not filled in their availability).
+- **Leader confirms** a slot (or another date / time), the length, a place or online link, and the agenda. Members
+  are notified and answer **Going / Can't make it** (the leader hears about "can't make it").
+- **Agenda** (generated, editable): what was completed since the last meeting, blocked and overdue steps with
+  owners, the next phase's steps with owners, any other business.
+- **After the meeting:** notes and action items; **Make it a step** turns an action item into a step for the
+  role its owner holds, with its due date (one click) and notifies the owner.
+- **Add to calendar** downloads an `.ics` file (times in UTC, works with Google / Outlook / Apple Calendar — no
+  Calendar API). Meetings appear in the Dashboard week strip and on the Team page.
+
+Tables (SQLite and Postgres): `meetings` (kind, title, reason, phase, status suggested / scheduled / done /
+dismissed, suggested slots, start, length, place, agenda, notes), `meeting_rsvps`, `meeting_actions`.
+The demo data has a past *Phase review: Design* with notes and an action item turned into a step, and an upcoming
+*Catch-up meeting* (alex going, sam can't make it).
+
+## My tasks: compact list + step details
+Each step is one line: status icon (to do ○, in progress, ready for review, done ✓, blocked ⚠ in red, waiting 🔒
+muted), the title (cut with "…" if long), the owner's initial in a circle (tooltip: name and role) and a due chip
+(red when overdue, amber within 2 days). "Mine / Whole team" switches between your steps and everyone's; phases are
+group headers with "x of y done". Clicking a step opens **Step details**: change the status (Start, Submit for
+review / Mark done, Mark blocked with a reason, Approve / Request changes for the reviewer), what "done" looks like,
+owner, due date with teaching week, hours, what it depends on and what it unlocks, the comments thread, and Break
+down further / Edit assignment / Reassign (leader). The dialog stays open while you work in it; closing it keeps
+the filter and the scroll position.

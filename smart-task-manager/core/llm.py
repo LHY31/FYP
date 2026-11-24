@@ -27,9 +27,11 @@ Rules:
   For non-software work, Design = research / planning / outline and Implementation = doing the main work
   (writing, analysis, building). Skip a phase only if nothing belongs in it.
 - Order the steps by dependency (e.g. ERD before tables, tables before queries, draft before proofreading).
-- "after" lists the numbers (1 = the first step in your list) of EARLIER steps that must be finished before this
-  step can start — real hand-offs only (tables after the ERD; each member's queries after the tables;
-  integration test after everyone's parts; submission last). Use [] when a step can start straight away.
+- "after" lists the numbers (1 = the first step in your list) of EARLIER steps whose output this step really
+  needs — real hand-offs only: (a) between phases, the first steps of a phase wait for the key outputs of the
+  previous phase (e.g. create tables after the ERD); (b) a prerequisite the brief states (draft -> review ->
+  submit). Steps of the same phase that can be done in parallel (e.g. each member's own queries) must NOT wait
+  for each other, and never chain steps just because they are listed in order. Use [] when a step can start now.
 - Every step takes at most 6 hours. Split anything bigger into smaller steps.
 - Cover EVERY deliverable and requirement in the brief, not only the marking-scheme items: e.g. workload
   matrix, personal reflection, test data, documentation, presentation rehearsal, final submission.

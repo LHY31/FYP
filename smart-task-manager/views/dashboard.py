@@ -4,8 +4,8 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from core import clock, collab, semester
-from core.ui import (due_label, estimated_chip, is_estimated, user_semester, esc, bar, chip, colors, current_user, empty_state, html, load_overview, module_badge, module_code,
+from core import clock, collab, meetings, semester
+from core.ui import (icon, due_label, estimated_chip, is_estimated, user_semester, esc, bar, chip, colors, current_user, empty_state, html, load_overview, module_badge, module_code,
                      module_color, module_index, onboarding_nudge, page_header, risk_color, risk_pill, show_chart,
                      start_of)
 
@@ -94,6 +94,9 @@ with m[3].container(border=True):
 offset = st.session_state.setdefault("week_offset", 0)
 ws = week_start + timedelta(weeks=offset)
 we = ws + timedelta(days=6)
+week_meetings = {}
+for m in meetings.meetings_for_user(user, ws, we):
+    week_meetings.setdefault(m["start_at"][:10], []).append(m)
 
 
 def toggle(sid, key):
@@ -145,6 +148,11 @@ with st.container(border=True):
                  f"<div style='font-size:1.25rem;font-weight:700;line-height:1.2'>{d.day}</div>")
             if hours > daily:
                 html(chip(f"Busy · {hours - daily:g} h over", risk_color("Medium"), size="0.64rem"))
+            for m in week_meetings.get(d.isoformat(), []):        # group meetings of this day
+                html(f"<div title='{esc(m['assignment_title'])}' style='font-size:0.72rem;line-height:1.3;"
+                     f"border-left:3px solid {c['primary']};padding:3px 6px;margin:2px 0;border-radius:4px;"
+                     f"background:{c['primary']}14'>{icon('groups', c['primary'], '1em')} <b>{m['start_at'][11:16]}</b> "
+                     f"{esc(m['title'])}</div>")
             for a, s in steps:
                 done = s["status"] == "done"
                 with st.container(key=f"mod{module_index(a['module'])}-{s['id']}"):

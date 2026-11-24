@@ -85,6 +85,41 @@ CREATE TABLE IF NOT EXISTS activity (
     body          TEXT NOT NULL,
     created_at    TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS meetings (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    assignment_id INTEGER NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL,   -- phase_review / catch_up / final_check / manual
+    title         TEXT NOT NULL,
+    reason        TEXT,            -- why it was suggested
+    phase         TEXT,            -- for a phase review
+    status        TEXT NOT NULL,   -- suggested / scheduled / done / dismissed
+    slots         TEXT,            -- JSON: the top suggested slots when it was suggested
+    start_at      TEXT,            -- ISO local date-time once scheduled
+    duration_min  INTEGER DEFAULT 60,
+    location      TEXT,            -- room or online link
+    agenda        TEXT,
+    notes         TEXT,
+    created_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meeting_rsvps (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    meeting_id    INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    answer        TEXT NOT NULL,   -- going / cannot
+    updated_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meeting_actions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    meeting_id    INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    body          TEXT NOT NULL,
+    owner         TEXT,            -- username
+    due           TEXT,            -- ISO date
+    step_id       INTEGER          -- the step it was turned into (no FK: the step may be split later)
+);
+CREATE TABLE IF NOT EXISTS app_meta (
+    key           TEXT PRIMARY KEY,  -- one-off data migrations that have run
+    value         TEXT
+);
 CREATE TABLE IF NOT EXISTS sus_responses (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -159,7 +194,8 @@ class _PgConnection:
 
     def execute(self, sql: str, params=()):
         sql_pg = sql.replace("?", "%s")
-        returning = sql.lstrip().upper().startswith("INSERT") and "RETURNING" not in sql.upper()
+        returning = (sql.lstrip().upper().startswith("INSERT") and "RETURNING" not in sql.upper()
+                     and "APP_META" not in sql.upper())                  # app_meta has no id column
         cur = self._conn.execute(sql_pg + (" RETURNING id" if returning else ""), tuple(params))
         return _PgResult(cur, cur.fetchone()["id"] if returning else None)
 
@@ -203,6 +239,8 @@ def init_db():
             con.execute("ALTER TABLE users ADD COLUMN semester_start TEXT")
         if "semester_weeks" not in users:
             con.execute("ALTER TABLE users ADD COLUMN semester_weeks INTEGER DEFAULT 14")
+        if "availability" not in users:            # JSON list like ["Mon-Evening", "Wed-Afternoon"]
+            con.execute("ALTER TABLE users ADD COLUMN availability TEXT")
         cols = _columns(con, "assignments")
         for name, kind in (("semester_start", "TEXT"), ("semester_weeks", "INTEGER"),
                            ("deadline_source", "TEXT"),     # stated / teaching_week / default / manual
@@ -215,6 +253,40 @@ def init_db():
                      "blocked_reason", "updated_at"):
             if name not in cols:
                 con.execute(f"ALTER TABLE subtasks ADD COLUMN {name} TEXT")
+    _run_once("prune_same_phase_dependencies_v1", _prune_chain_dependencies)
+
+
+def _run_once(key: str, fn):
+    with connect() as con:
+        if con.execute("SELECT 1 FROM app_meta WHERE key=?", (key,)).fetchone():
+            return
+    fn()
+    with connect() as con:
+        con.execute("INSERT INTO app_meta (key, value) VALUES (?, ?)", (key, clock.now().isoformat(timespec="seconds")))
+
+
+def _prune_chain_dependencies():
+    """One-off: older plans chained every step of a phase after the previous one, which blocked whole phases.
+    Keep only real hand-offs (across phases, or a stated prerequisite such as draft -> revise), then make sure no
+    unfinished step is due on or before a step it waits for (never later than the deadline)."""
+    from core.scheduler import respect_dependencies     # local imports: these modules do not import db
+    from core.templates import is_real_handoff
+    with connect() as con:
+        assignments = [dict(r) for r in con.execute("SELECT id, deadline FROM assignments").fetchall()]
+    for a in assignments:
+        steps = list_subtasks(a["id"])
+        by_id = {s["id"]: s for s in steps}
+        with connect() as con:
+            for s in steps:
+                ids = [int(x) for x in str(s.get("depends_on") or "").split(",") if x.strip().isdigit()]
+                keep = [i for i in ids if i in by_id and is_real_handoff(s, by_id[i])]
+                if keep != ids:
+                    s["depends_on"] = ",".join(map(str, keep)) or None
+                    con.execute("UPDATE subtasks SET depends_on=? WHERE id=?", (s["depends_on"], s["id"]))
+            fixed = respect_dependencies(steps, date.fromisoformat(a["deadline"]))
+            for old, new in zip(steps, fixed):
+                if str(new["planned_due"]) != old["planned_due"]:
+                    con.execute("UPDATE subtasks SET planned_due=? WHERE id=?", (str(new["planned_due"]), old["id"]))
 
 
 # ---------------- users ----------------
@@ -259,6 +331,23 @@ def set_semester(user_id: int, start: date | None, weeks: int):
     with connect() as con:
         con.execute("UPDATE users SET semester_start=?, semester_weeks=? WHERE id=?",
                     (start.isoformat() if start else None, int(weeks), user_id))
+
+
+def set_availability(user_id: int, slots: list[str]):
+    with connect() as con:
+        con.execute("UPDATE users SET availability=? WHERE id=?", (json.dumps(sorted(set(slots))), user_id))
+
+
+def add_step(assignment_id: int, title: str, est_hours: float, due: date, role: str | None, phase: str | None,
+             description: str = "") -> int:
+    """Append one step (e.g. from a meeting action item) at the end of its phase order."""
+    with connect() as con:
+        row = con.execute("SELECT MAX(seq) AS m FROM subtasks WHERE assignment_id=?", (assignment_id,)).fetchone()
+        return con.execute(
+            "INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, role, phase, "
+            "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (assignment_id, (row["m"] or 0) + 1, title, description, float(est_hours), due.isoformat(), role, phase,
+             clock.now().isoformat(timespec="seconds"))).lastrowid
 
 
 def set_daily_hours(user_id: int, daily_hours: float):

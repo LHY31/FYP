@@ -322,8 +322,8 @@ def _half(x: float) -> float:
 
 def split_long_steps(steps: list[dict], max_hours: float = MAX_STEP_HOURS) -> list[dict]:
     """Steps longer than max_hours become 'Title (part 1 of 2)', ... with the hours shared out.
-    Part 1 waits for what the step waited for, each later part for the part before it, and steps that waited
-    for the long step now wait for its last part."""
+    Every part waits for what the step waited for (parts are not chained), and steps that waited for the long
+    step now wait for all of its parts."""
     out, mapping = [], {}
     for s in steps:
         h = float(s["est_hours"])
@@ -334,10 +334,9 @@ def split_long_steps(steps: list[dict], max_hours: float = MAX_STEP_HOURS) -> li
         parts = [_half(h / n)] * n
         parts[-1] = max(0.5, round((h - sum(parts[:-1])) * 2) / 2)
         titles = [f"{s['title']} (part {k} of {n})"[:120] for k in range(1, n + 1)]
-        for k, ph in enumerate(parts):
-            out.append({**s, "title": titles[k], "est_hours": ph,
-                        "after": list(s.get("after") or []) if k == 0 else [titles[k - 1]]})
-        mapping[s["title"]] = [titles[-1]]
+        for k, ph in enumerate(parts):            # parts can run in parallel: no chain between them
+            out.append({**s, "title": titles[k], "est_hours": ph, "after": list(s.get("after") or [])})
+        mapping[s["title"]] = titles              # whoever waited for the long step waits for all its parts
     return remap_after(out, mapping) if mapping else out
 
 
@@ -373,31 +372,87 @@ _DEP_RULES = [
     (r"integrat|full test|system test|end-to-end", r"__IMPLEMENTATION__"),
     (r"rehears|presentation|\bdemo\b|slides", r"integrat|full test|system test|compile|final report"),
     (r"final check|submit|submission", r"__DOCS__"),
+    (r"\b(select|choose|decide on|pick|shortlist)\b", r"research|explore|investigat|compare|survey|literature"),
+    (r"outline|plan the (report|essay|structure)", r"\b(select|choose|decide on|pick)\b|research|literature"),
     (r"write (the )?(first )?draft|write (the )?(report|essay|sections)", r"outline|research|literature|plan the"),
     (r"revise|proofread|improve the draft", r"draft"),
 ]
 
 
+def _explicit(step: dict, dep: dict) -> bool:
+    """A stated prerequisite: e.g. tables need the ERD, the draft needs the outline, submission needs the docs."""
+    title, dt = step["title"].lower(), dep["title"].lower()
+    for who, what in _DEP_RULES:
+        if not re.search(who, title):
+            continue
+        if what == "__IMPLEMENTATION__":
+            hit = dep.get("phase") == "Implementation"
+        elif what == "__DOCS__":
+            hit = dep.get("phase") == "Documentation & presentation"
+        else:
+            hit = bool(re.search(what, dt))
+        if hit and not re.search(who, dt):
+            return True
+    return False
+
+
+def is_real_handoff(step: dict, dep: dict) -> bool:
+    """Keep a dependency only for a real hand-off: across phases, or a stated prerequisite inside a phase.
+    Steps of the same phase that can run in parallel must not wait for each other."""
+    return (dep.get("phase") or "") != (step.get("phase") or "") or _explicit(step, dep)
+
+
+# the outputs of a phase that the next phase really builds on
+_KEY_OUTPUT = re.compile(r"(?i)complete together|\berd\b|entity|schema|data model|logical design|outline|plan the|"
+                         r"requirements|understand|brief|research|proposal|architecture|wireframe|design the system|"
+                         r"agree who|select|choose|integrat")
+
+
 def infer_dependencies(steps: list[dict]) -> list[dict]:
-    """Add obvious 'after' links (e.g. tables wait for the ERD) on top of the links a plan already has. Only
-    earlier steps are used, so there are no cycles; per-member build steps wait for the same member's design."""
+    """Dependencies only for real hand-offs (no chains inside a phase):
+    (a) between phases: the first steps of a phase wait for the key output steps of the previous phase;
+    (b) stated prerequisites: tables after the ERD, draft after the outline, revise after the draft,
+        integration after the implementation, submission after the documentation.
+    Links the AI gave are kept if they are real hand-offs. Only earlier steps are used, so there are no cycles."""
+    pos = {s["title"]: i for i, s in enumerate(steps)}
     for i, s in enumerate(steps):
-        title, after = s["title"].lower(), list(s.get("after") or [])      # keep links the plan already has
-        for who, what in _DEP_RULES:
-            if not re.search(who, title):
-                continue
-            for e in steps[:i]:
-                et = e["title"].lower()
-                if what == "__IMPLEMENTATION__":
-                    hit = e.get("phase") == "Implementation"
-                elif what == "__DOCS__":
-                    hit = e.get("phase") == "Documentation & presentation"
-                else:
-                    hit = re.search(what, et) and not re.search(who, et)
-                if hit:
-                    after.append(e["title"])
-        s["after"] = list(dict.fromkeys(after))[:12]
-    return link_member_steps(steps)
+        kept = [t for t in (s.get("after") or []) if t in pos and pos[t] < i and is_real_handoff(s, steps[pos[t]])]
+        kept += [d["title"] for d in steps[:i] if _explicit(s, d)]
+        s["after"] = list(dict.fromkeys(kept))[:30]
+    phases = list(dict.fromkeys(s.get("phase") for s in steps))
+    for k in range(1, len(phases)):
+        prev = [d for d in steps if d.get("phase") == phases[k - 1]]
+        outputs = [d for d in prev if _KEY_OUTPUT.search(d["title"])]
+        if not outputs:                                  # else: the steps nothing else in that phase waits for
+            needed = {t for d in prev for t in d.get("after") or []}
+            outputs = [d for d in prev if d["title"] not in needed]
+        for s in steps:
+            if s.get("phase") != phases[k] or any(
+                    steps[pos[t]].get("phase") != s.get("phase") for t in s["after"] if t in pos):
+                continue                                 # already waits for an earlier phase
+            own = [d for d in outputs if s.get("role") and d.get("role") == s.get("role")]
+            shared = [d for d in outputs if _KEY_OUTPUT.search(d["title"])]
+            gate = (shared + own) or outputs
+            s["after"] = list(dict.fromkeys(s["after"] + [d["title"] for d in gate]))[:30]
+    return reduce_dependencies(link_member_steps(steps))
+
+
+def reduce_dependencies(steps: list[dict]) -> list[dict]:
+    """Drop links that are already implied: if C waits for B and B waits for A, C does not also need A."""
+    after = {s["title"]: set(s.get("after") or []) for s in steps}
+
+    def reach(t, seen):
+        for x in after.get(t, ()):
+            if x not in seen:
+                seen.add(x)
+                reach(x, seen)
+        return seen
+
+    for s in steps:
+        deps = list(dict.fromkeys(s.get("after") or []))
+        implied = set().union(*[reach(d, set()) for d in deps]) if deps else set()
+        s["after"] = [d for d in deps if d not in implied]
+    return steps
 
 
 def link_member_steps(steps: list[dict]) -> list[dict]:

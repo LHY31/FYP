@@ -27,9 +27,61 @@ def schedule(subtasks: list[dict], deadline: date, start: date | None = None) ->
         return [{**s, "planned_due": deadline} for s in subtasks]
     work_days, work_end = _window(span, start, deadline)
     roles = {s.get("role") for s in subtasks if s.get("role")}
-    if len(roles) < 2:
-        return _sequential(subtasks, start, work_days, work_end)
-    return _parallel(subtasks, start, work_days, work_end)
+    out = (_sequential if len(roles) < 2 else _parallel)(subtasks, start, work_days, work_end)
+    return respect_dependencies(out, work_end)
+
+
+def _dependency_index(steps: list[dict]) -> list[list[int]]:
+    """For each step, the positions of the steps it waits for: 'after' (titles, in plans and the editor) or
+    'depends_on' (ids, for saved steps)."""
+    by_title = {}
+    by_id = {}
+    for i, s in enumerate(steps):
+        by_title.setdefault(str(s.get("title", "")).strip().lower(), i)
+        if s.get("id") is not None:
+            by_id[str(s["id"])] = i
+    out = []
+    for i, s in enumerate(steps):
+        deps = [by_title.get(t.strip().lower()) for t in (s.get("after") or []) if isinstance(t, str)]
+        deps += [by_id.get(x.strip()) for x in str(s.get("depends_on") or "").split(",") if x.strip()]
+        out.append([d for d in dict.fromkeys(deps) if d is not None and d != i])
+    return out
+
+
+def respect_dependencies(steps: list[dict], work_end: date) -> list[dict]:
+    """Make every step due strictly after all the steps it depends on (topological order), never after the end
+    of the work window (the buffer before the deadline is kept). Done steps keep their date."""
+    deps = _dependency_index(steps)
+    indeg = [len(d) for d in deps]
+    users = [[] for _ in steps]
+    for i, d in enumerate(deps):
+        for j in d:
+            users[j].append(i)
+    order, ready = [], [i for i, n in enumerate(indeg) if n == 0]
+    while ready:                                          # Kahn's algorithm (list order on ties)
+        i = ready.pop(0)
+        order.append(i)
+        for k in users[i]:
+            indeg[k] -= 1
+            if indeg[k] == 0:
+                ready.append(k)
+    order += [i for i in range(len(steps)) if i not in order]   # a cycle (should not happen): keep list order
+    out = [dict(s) for s in steps]
+    as_date = lambda v: date.fromisoformat(v) if isinstance(v, str) else v
+    for s in out:
+        s["planned_due"] = as_date(s["planned_due"])
+    open_ = lambda i: out[i].get("status") != "done"
+    for i in order:                                       # forward: push a step after its prerequisites
+        if deps[i] and open_(i):
+            latest = max(out[j]["planned_due"] for j in deps[i])
+            if out[i]["planned_due"] <= latest:
+                out[i]["planned_due"] = min(latest + timedelta(days=1), max(work_end, latest))
+    earliest = min((s["planned_due"] for s in out), default=work_end)
+    for i in reversed(order):                             # backward: near the deadline, pull prerequisites earlier
+        for j in deps[i]:
+            if open_(j) and out[j]["planned_due"] >= out[i]["planned_due"]:
+                out[j]["planned_due"] = max(out[i]["planned_due"] - timedelta(days=1), earliest)
+    return out
 
 
 def _sequential(subtasks, start, work_days, work_end):

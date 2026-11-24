@@ -1,8 +1,9 @@
 import json
 
+import pandas as pd
 import streamlit as st
 
-from core import clock, db, semester
+from core import clock, db, meetings, semester
 from core.risk import QUESTIONS, load_model, predict_student_risk
 from core.ui import chip, current_user, html, page_header, risk_color
 
@@ -102,6 +103,27 @@ with st.container(border=True):
             st.rerun()
     if note := st.session_state.pop("sem_saved", None):
         st.success(note, icon=":material/check_circle:")
+
+# ---------------- weekly availability (for group meetings) ----------------
+st.write("")
+with st.container(border=True):
+    free = meetings.availability(user)
+    html("<div class='stm-section'><span>When are you usually free?</span>"
+         f"<span class='stm-muted'>{len(free)} of 21 slots ticked</span></div>")
+    st.caption("Used to suggest group meeting times that suit everyone (morning 10:00, afternoon 14:00, "
+               "evening 20:00). Teammates only see whether you are free in a suggested slot.")
+    with st.form("availability", border=False):
+        grid = pd.DataFrame([{"When": part, **{d: f"{d}-{part}" in free for d in meetings.DAYS}}
+                             for part in meetings.PARTS])
+        edited = st.data_editor(grid, hide_index=True, width="stretch", key="avail_grid",
+                                column_config={"When": st.column_config.TextColumn("", disabled=True, width=90),
+                                               **{d: st.column_config.CheckboxColumn(d, width=60)
+                                                  for d in meetings.DAYS}})
+        if st.form_submit_button("Save availability", icon=":material/event_available:"):
+            db.set_availability(user["id"], [f"{d}-{r['When']}" for r in edited.to_dict("records")
+                                             for d in meetings.DAYS if r[d]])
+            st.session_state["sem_saved"] = "Availability saved."
+            st.rerun()
 
 # ---------------- password (the only place an existing account can get or change one) ----------------
 st.write("")

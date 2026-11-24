@@ -2,14 +2,14 @@
 Run from the project folder:  python scripts/seed_demo.py
 """
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core import clock, db                                   # noqa: E402
 from core.risk import predict_student_risk, load_model  # noqa: E402
 from core.scheduler import schedule                   # noqa: E402
-from core import collab                                # noqa: E402
+from core import collab, meetings                      # noqa: E402
 from core.templates import (assign_roles, build_from_template, infer_dependencies, order_by_phase,  # noqa: E402
                             split_long_steps)
 
@@ -71,6 +71,36 @@ if (s := first_of("sam")):
     collab.add_comment(s["id"], by_name["sam"], "Draft screens: https://example.com/figma-demo (links are fine)")
 if (s := first_of("demo")):
     collab.set_status(s["id"], "in_progress", by_name["demo"])
+# ---------------- demo meetings: availability, a past phase review with notes, an upcoming catch-up ----------------
+db.set_availability(u["id"], ["Mon-Evening", "Tue-Afternoon", "Wed-Evening", "Thu-Afternoon", "Sat-Morning"])
+db.set_availability(teammate["id"], ["Tue-Afternoon", "Wed-Evening", "Thu-Afternoon", "Fri-Evening"])
+db.set_availability(sam["id"], ["Wed-Evening", "Thu-Afternoon", "Sat-Morning", "Sun-Evening"])
+group = db.get_assignment(group_id)
+leader = db.get_user(u["id"])
+# the status changes above already made the app suggest "Phase review: Design" -> use that one (held 3 days ago)
+past_id = next((m["id"] for m in meetings.list_meetings(group_id, ("suggested",)) if m["kind"] == "phase_review"),
+               None) or meetings.create_manual(group, leader)
+with db.connect() as con:
+    con.execute("UPDATE meetings SET kind='phase_review', phase='Design', title='Phase review: Design', "
+                "reason='every step of Design is done' WHERE id=?", (past_id,))
+meetings.schedule(past_id, datetime.combine(T - timedelta(days=3), datetime.min.time()).replace(hour=20), 45,
+                  "Library discussion room 2", meetings.build_agenda(group), leader)
+meetings.set_rsvp(past_id, db.get_user(teammate["id"]), "going")
+meetings.set_rsvp(past_id, db.get_user(sam["id"]), "going")
+meetings.save_notes(past_id, "- Design signed off.\n- alex starts the core features; sam finishes the screens.\n"
+                             "- Next check-in after the first features work.", leader)
+act = meetings.add_action(past_id, "Share the API list with the team", "alex", T + timedelta(days=2), leader)
+meetings.action_to_step(act, leader, hours=1)
+next_id = meetings.create_manual(group, leader)
+with db.connect() as con:
+    con.execute("UPDATE meetings SET kind='catch_up', title='Catch-up meeting', "
+                "reason='a step is blocked (colour palette)' WHERE id=?", (next_id,))
+slot = meetings.best_slots(group)[0]
+meetings.schedule(next_id, datetime.fromisoformat(f"{slot['date']}T{slot['time']}"), 30,
+                  "https://meet.example.com/mad-group", meetings.build_agenda(group, meetings.get_meeting(next_id)), leader)
+meetings.set_rsvp(next_id, db.get_user(teammate["id"]), "going")
+meetings.set_rsvp(next_id, db.get_user(sam["id"]), "cannot")
 code = db.ensure_join_code(group_id)
 print("Demo user 'demo' created with", len(demo), "assignments. Sign in with username: demo")
 print(f"Demo group 'Mobile app group project': demo leads, alex = Developer, sam = UI Designer (join code {code}).")
+print(f"Demo meetings: a past phase review with notes, and a catch-up on {slot['date']} {slot['time']}.")

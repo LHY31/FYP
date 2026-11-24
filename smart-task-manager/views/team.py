@@ -3,12 +3,12 @@
 The leader (creator) manages the group; members see a read-only version. PRIVACY: only step-level progress,
 lateness and workload are shown — never another member's ML risk or profile answers.
 """
-from datetime import date
+from datetime import date, datetime, time as dtime, timedelta
 
 import pandas as pd
 import streamlit as st
 
-from core import clock, collab, db
+from core import clock, collab, db, meetings
 from core.ui import (bar, chip, colors, current_user, due_label, empty_state, esc, html, icon, module_badge,
                      page_header, risk_color)
 
@@ -138,8 +138,133 @@ with st.container(border=True):
     feed = collab.list_activity(aid, 40)
     if not feed:
         html("<div class='stm-muted'>No activity yet.</div>")
-    html("".join(f"<div class='stm-row'><span><b>{esc(e['username'] or 'someone')}</b> {esc(e['body'])}</span>"
+    html("".join(f"<div class='stm-row'><span><b>{esc(e['username'] or 'Smart Task Manager')}</b> {esc(e['body'])}</span>"
                  f"<span class='stm-muted' style='white-space:nowrap'>{e['created_at'][5:16].replace('T', ' ')}</span>"
                  f"</div>" for e in feed))
 if not is_leader:
     st.caption(f"Read-only: only the leader ({a['owner']}) can manage members and reassign steps. You can comment.")
+
+# ---------------- meetings ----------------
+ANSWER = {"going": "Going", "cannot": "Can't make it"}
+people = meetings.members_of(a)
+with st.container(border=True):
+    head, act = st.columns([4, 1.4], vertical_alignment="center")
+    head.markdown("<div class='stm-section' style='margin:0'><span>Meetings</span></div>", unsafe_allow_html=True)
+    if is_leader and act.button("Plan a meeting", icon=":material/event:", key="mt_new", width="stretch"):
+        meetings.create_manual(a, user)
+        st.rerun()
+    st.caption("Suggested automatically when a phase is finished, when work is stuck (a step blocked for more than "
+               "2 days, or 2+ steps overdue) and 4 days before the deadline. Slots use everyone's availability "
+               "(My profile) and skip days when a member has another assignment due.")
+    all_m = meetings.list_meetings(aid)
+    if not all_m:
+        html("<div class='stm-muted'>No meetings yet.</div>")
+
+    for m in [x for x in all_m if x["status"] == "suggested"]:
+        with st.container(border=True):
+            html(f"<div class='stm-section'><span>{icon('event_upcoming', c['primary'])} {esc(m['title'])}</span>"
+                 f"{chip('suggested', risk_color('Medium'))}</div><div class='stm-muted' style='font-size:0.82rem'>"
+                 f"Why: {esc(m['reason'] or '')}</div>")
+            if not is_leader:
+                st.caption(f"Waiting for {a['owner']} to pick a time.")
+                continue
+            slots = meetings.best_slots(a)
+            labels = [f"{meetings.slot_label(s)} — {s['score']}/{s['of']} free"
+                      + (f": {', '.join(s['free'])}" if s["free"] else "")
+                      + (f" · availability not set: {', '.join(s['unknown'])}" if s["unknown"] else "")
+                      for s in slots] + ["Another time…"]
+            pick = st.radio("Pick a time", range(len(labels)), format_func=lambda i: labels[i], key=f"mt_pick_{m['id']}")
+            if pick == len(slots):
+                d1, d2 = st.columns(2)
+                day = d1.date_input("Date", clock.today(), min_value=clock.today(), key=f"mt_d_{m['id']}")
+                at = d2.time_input("Time", dtime(14, 0), key=f"mt_t_{m['id']}")
+            else:
+                day = date.fromisoformat(slots[pick]["date"])
+                at = dtime.fromisoformat(slots[pick]["time"])
+            l1, l2 = st.columns([3, 1])
+            place = l1.text_input("Place or online link", key=f"mt_loc_{m['id']}",
+                                  placeholder="e.g. Library room 3, or https://meet.google.com/...")
+            length = l2.number_input("Minutes", 15, 240, 60, 15, key=f"mt_len_{m['id']}")
+            agenda = st.text_area("Agenda (generated — edit freely)", meetings.build_agenda(a, m), height=220,
+                                  key=f"mt_ag_{m['id']}")
+            b1, b2 = st.columns(2)
+            if b1.button("Confirm and invite", icon=":material/send:", type="primary", key=f"mt_ok_{m['id']}",
+                         width="stretch"):
+                meetings.schedule(m["id"], datetime.combine(day, at), length, place, agenda, user)
+                st.session_state["team_flash"] = f"“{m['title']}” is on {day:%a %d %b} at {at:%H:%M}. Everyone was invited."
+                st.rerun()
+            if b2.button("Not needed", key=f"mt_no_{m['id']}", width="stretch"):
+                meetings.dismiss(m["id"], user)
+                st.rerun()
+
+    for m in [x for x in all_m if x["status"] in ("scheduled", "done")][::-1]:
+        start = datetime.fromisoformat(m["start_at"])
+        past = start < clock.now()
+        answers = meetings.rsvps(m["id"])
+        label = (f"{m['title']} · {start:%a %d %b, %H:%M}" + (" · done" if m["status"] == "done" else
+                                                              " · past" if past else ""))
+        with st.expander(label, icon=":material/event_available:" if m["status"] == "done" else ":material/event:",
+                         expanded=m["status"] != "done"):
+            html(f"<div style='font-size:0.85rem'>{icon('schedule', size='1em')} {start:%A %d %B, %H:%M} · "
+                 f"{int(m['duration_min'] or 60)} min"
+                 + (f" · {icon('place', size='1em')} {esc(m['location'])}" if m.get("location") else "") + "</div>"
+                 + "<div style='font-size:0.82rem;margin-top:6px'>"
+                 + " ".join(chip(f"{p} · {ANSWER.get(answers.get(p), 'no answer')}",
+                                 risk_color("Low") if answers.get(p) == "going" else
+                                 risk_color("High") if answers.get(p) == "cannot" else c["muted"]) for p in people)
+                 + "</div>")
+            r1, r2, r3 = st.columns(3)
+            if not past and user["username"] in people:
+                if r1.button("Going", icon=":material/check:", key=f"mt_y_{m['id']}", width="stretch",
+                             type="primary" if answers.get(user["username"]) == "going" else "secondary"):
+                    meetings.set_rsvp(m["id"], user, "going")
+                    st.rerun()
+                if r2.button("Can't make it", icon=":material/close:", key=f"mt_n_{m['id']}", width="stretch",
+                             type="primary" if answers.get(user["username"]) == "cannot" else "secondary"):
+                    meetings.set_rsvp(m["id"], user, "cannot")
+                    st.rerun()
+            r3.download_button("Add to calendar", meetings.to_ics(m, a), file_name=f"meeting-{m['id']}.ics",
+                               mime="text/calendar", icon=":material/calendar_add_on:", key=f"mt_ics_{m['id']}",
+                               width="stretch")
+            if is_leader and m["status"] != "done":
+                new_agenda = st.text_area("Agenda", m.get("agenda") or meetings.build_agenda(a, m), height=200,
+                                          key=f"mt_age_{m['id']}")
+                if new_agenda != (m.get("agenda") or "") and st.button("Save agenda", key=f"mt_ags_{m['id']}"):
+                    meetings.update_agenda(m["id"], new_agenda, user)
+                    st.rerun()
+            else:
+                st.markdown(m.get("agenda") or "")
+            if past or m["status"] == "done":                       # after the meeting: notes + action items
+                st.markdown("**Notes**")
+                if is_leader:
+                    notes = st.text_area("Notes", m.get("notes") or "", key=f"mt_nt_{m['id']}",
+                                         label_visibility="collapsed", placeholder="What was decided?")
+                    if st.button("Save notes", key=f"mt_nts_{m['id']}", icon=":material/save:"):
+                        meetings.save_notes(m["id"], notes, user)
+                        st.rerun()
+                else:
+                    st.markdown(m.get("notes") or "_No notes yet._")
+                st.markdown("**Action items**")
+                for it in meetings.list_actions(m["id"]):
+                    i1, i2 = st.columns([4, 1.4], vertical_alignment="center")
+                    i1.markdown(f"{esc(it['body'])} <span class='stm-muted'>· {esc(it['owner'] or 'team')} · due "
+                                f"{date.fromisoformat(it['due']):%d %b}</span>", unsafe_allow_html=True)
+                    if it.get("step_id"):
+                        i2.caption("Step created")
+                    elif is_leader and i2.button("Make it a step", key=f"mt_as_{it['id']}", icon=":material/add_task:",
+                                                 width="stretch"):
+                        meetings.action_to_step(it["id"], user)
+                        st.session_state["team_flash"] = f"“{it['body']}” is now a step for {it['owner'] or 'the team'}."
+                        st.rerun()
+                if is_leader:
+                    with st.form(f"mt_act_{m['id']}", clear_on_submit=True, border=False):
+                        f1, f2, f3 = st.columns([3, 1.4, 1.4])
+                        body = f1.text_input("Action item", placeholder="e.g. Fix the foreign keys in the tables")
+                        who = f2.selectbox("Owner", people)
+                        due = f3.date_input("Due", clock.today() + timedelta(days=3), min_value=clock.today())
+                        if st.form_submit_button("Add action item", icon=":material/add:"):
+                            try:
+                                meetings.add_action(m["id"], body, who, due, user)
+                                st.rerun()
+                            except ValueError as e:
+                                st.error(str(e))

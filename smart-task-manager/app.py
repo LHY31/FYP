@@ -3,7 +3,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from core import clock, collab, db
+from core import clock, collab, db, meetings
 from core.ui import esc, due_label, MODULE_PALETTE, colors, current_user, is_dark, mode, risk_color
 
 ASSETS = Path(__file__).parent / "assets"
@@ -44,6 +44,28 @@ h1, h2, h3, h4 {{letter-spacing: -0.015em;}}
              border-bottom:1px solid {c['border']}; padding-bottom:3px;}}
 .stm-phase .stm-muted {{text-transform:none; letter-spacing:0; font-weight:500;}}
 [class*="st-key-split_"] button {{min-height:0; height:28px; padding:0 6px;}}
+/* My tasks: one line per step — status icon + title (button), owner avatar, due chip; nothing wraps */
+[class*="st-key-row_"] {{flex-wrap:nowrap !important; gap:6px !important; min-height:32px;}}
+[class*="st-key-row_"] > div {{min-width:0;}}
+[class*="st-key-row_"] > div:first-child {{flex:1 1 auto;}}
+[class*="st-key-step_"] button {{justify-content:flex-start; min-height:30px; padding:2px 6px; border-radius:6px;
+                                width:100%; overflow:hidden;}}
+[class*="st-key-step_"] button:hover {{background:{c['subtle']};}}
+[class*="st-key-step_"] button > div, [class*="st-key-step_"] button > div > span {{justify-content:flex-start !important;
+                                width:100%; min-width:0; overflow:hidden;}}
+[class*="st-key-step_"] button [data-testid="stMarkdownContainer"] {{min-width:0; overflow:hidden;}}
+[class*="st-key-row_"] {{margin:-6px 0;}}
+[class*="st-key-step_"] button p {{white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-align:left;
+                                  font-size:0.9rem;}}
+[class*="st-key-step_blocked_"] [data-testid="stIconMaterial"] {{color:{risk_color('High')};}}
+[class*="st-key-step_done_"] [data-testid="stIconMaterial"] {{color:{risk_color('Low')};}}
+[class*="st-key-step_review_"] [data-testid="stIconMaterial"] {{color:{risk_color('Medium')};}}
+[class*="st-key-step_in_progress_"] [data-testid="stIconMaterial"] {{color:{c['primary']};}}
+[class*="st-key-step_done_"] button p {{text-decoration:line-through; color:{c['muted']};}}
+[class*="st-key-row_waiting_"] {{opacity:.55;}}
+[class*="st-key-row_"] .stm-chip {{white-space:nowrap;}}
+.stm-avatar.stm-avatar-sm {{width:24px; height:24px; font-size:0.7rem; display:inline-flex; margin-right:6px;
+                 vertical-align:middle;}}
 .stm-chip {{display:inline-block; padding:1px 8px; border-radius:999px; font-weight:600; line-height:1.55;
            white-space:nowrap; vertical-align:middle;}}
 .stm-icon {{font-family:'Material Symbols Rounded'; font-weight:normal; font-style:normal; line-height:1;
@@ -160,6 +182,11 @@ else:
                st.Page("views/feedback.py", title="Feedback", icon=":material/rate_review:")],
     }
     pg = st.navigation(pages)
+    # meeting triggers once per page load (at most once a minute): phase finished, work stuck, deadline close
+    last = st.session_state.get("meeting_check")
+    if not last or (clock.now() - last).total_seconds() > 60:
+        meetings.check_all(user)
+        st.session_state["meeting_check"] = clock.now()
     with st.sidebar:
         initials = "".join(p[0] for p in user["username"].replace("_", " ").split()[:2]).upper() or "?"
         risk = (f"<div style='color:{risk_color(user['risk_level'])};font-size:0.75rem;font-weight:600'>"

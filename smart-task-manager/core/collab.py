@@ -187,7 +187,15 @@ def set_status(step_id: int, new: str, actor: dict, reason: str | None = None) -
                step_id, actor=actor)
     elif new == "done":
         _unlock_next(s, a, roles, actor)
+    _meeting_triggers(a)
     return new
+
+
+def _meeting_triggers(a: dict):
+    """Steps changed: maybe a phase is finished or work is stuck -> suggest a meeting (core/meetings.py)."""
+    if a.get("is_group"):
+        from core import meetings                  # local import: meetings imports this module
+        meetings.check_triggers(a)
 
 
 def approve(step_id: int, actor: dict):

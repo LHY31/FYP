@@ -3,11 +3,11 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
-from core import clock, collab, db
+from core import clock, collab, db, semester
 from core.llm import break_down_step, llm_available
 from core.scheduler import schedule
 from core.templates import guess_phase
-from core.ui import (due_label, estimated_chip, is_estimated, esc, bar, chip, colors, current_user, days_text, empty_state, html, icon, load_overview,
+from core.ui import (assignment_semester, due_label, estimated_chip, is_estimated, esc, bar, chip, colors, current_user, days_text, empty_state, html, icon, load_overview,
                      module_badge, neutral_chip, onboarding_nudge, page_header, risk_color, risk_pill, start_of)
 
 user = current_user()
@@ -39,118 +39,192 @@ FILTERS = {
 counts = {k: sum(1 for a in items if f(a)) for k, (_, f) in FILTERS.items()}
 choice = st.pills("Filter", list(FILTERS), default="all", key="mt_filter", label_visibility="collapsed",
                   format_func=lambda k: f"{FILTERS[k][0]} · {counts[k]}" if counts[k] else FILTERS[k][0]) or "all"
+scope = st.segmented_control("Steps", ["mine", "team"], default="mine", key="mt_scope", required=True,
+                              format_func=lambda k: "Mine" if k == "mine" else "Whole team",
+                              label_visibility="collapsed") or "mine"
 shown = [a for a in items if FILTERS[choice][1](a)]
 if not shown:
     html("<div class='stm-muted' style='padding:18px 4px'>No assignments match this filter.</div>")
 
 
 STATUS_COLOR = {"todo": c["muted"], "in_progress": c["primary"], "review": risk_color("Medium"),
-                "done": risk_color("Low"), "blocked": risk_color("High")}
+                "done": risk_color("Low"), "blocked": risk_color("High"), "waiting": c["muted"]}
+STATUS_ICON = {"todo": "radio_button_unchecked", "in_progress": "timelapse", "review": "adjust",
+               "done": "check_circle", "blocked": "warning", "waiting": "lock"}
+STATUS_TEXT = {**collab.STATUSES, "waiting": "Waiting"}
 
 
-def status_changed(sid: int):
-    """Status picked in a step row. 'Blocked' first asks for a reason; everything else is saved at once."""
-    new = st.session_state[f"st_{sid}"]
-    if new == "blocked":
-        st.session_state["block_pending"] = sid
-        return
-    try:
-        final = collab.set_status(sid, new, user)
-        if final != new:
-            st.session_state["flash"] = "Sent to the reviewer — it becomes Done when they approve it."
-    except ValueError as e:
-        st.session_state["flash_err"] = str(e)
+def shown_status(s: dict, subs: list[dict], a: dict) -> str:
+    """The list shows 'waiting' (lock) for a step that is not started and still waits for a prerequisite."""
+    if s["status"] == "todo" and collab.waiting_for(s, subs, a, a["roles"]):
+        return "waiting"
+    return s["status"]
 
 
-def step_row(a: dict, s: dict, subs: list[dict], counts: dict):
-    """One step: status, title (+ waiting / blocked / review line), role, hours, due date, comments, split."""
-    sid, status = s["id"], s["status"]
+def avatar(username: str, role: str | None) -> str:
+    tip = esc(username + (f" · {role}" if role else ""))
+    return (f"<span class='stm-avatar stm-avatar-sm' title='{tip}'>{esc((username or '?')[:1].upper())}</span>")
+
+
+def open_step(sid: int):
+    st.session_state["open_step"] = sid
+
+
+def step_row(a: dict, s: dict, subs: list[dict]):
+    """One compact line: status icon + title (click = details) · owner avatar · due chip."""
+    shown = shown_status(s, subs, a)
     owner = collab.owner_of_step(s, a, a["roles"])
+    with st.container(horizontal=True, key=f"row_{shown}_{s['id']}", vertical_alignment="center", gap="small"):
+        st.button(s["title"], icon=f":material/{STATUS_ICON[shown]}:", key=f"step_{shown}_{s['id']}",
+                  type="tertiary", width="stretch", on_click=open_step, args=(s["id"],))
+        st.markdown(avatar(owner, s.get("role")) + due_chip(s), unsafe_allow_html=True, width="content")
+
+
+def close_step():
+    for k in ("open_step", "dlg_block", "dlg_changes"):
+        st.session_state.pop(k, None)
+
+
+@st.dialog("Step details", width="large", on_dismiss=close_step)
+def step_dialog(a: dict, s: dict):
+    sid, status = s["id"], s["status"]
+    subs = a["subtasks"]
+    owner = collab.owner_of_step(s, a, a["roles"])
+    is_leader = user["username"] == collab.leader_of(a)
+    is_reviewer = user["username"] == collab.reviewer_of(a)
     can_edit = not a["is_group"] or user["username"] in (owner, collab.leader_of(a), collab.reviewer_of(a))
-    key = f"st_{sid}"
-    if st.session_state.get("block_pending") != sid and st.session_state.get(key) not in (None, status):
-        st.session_state[key] = status                      # a cancelled 'Blocked' goes back to the saved status
-    col_st, col_t, col_role, col_h, col_due, col_c, col_split = st.columns([1.55, 5.2, 2.2, 0.6, 1.45, 0.6, 0.45],
-                                                                          vertical_alignment="center")
-    opts = collab.allowed_statuses(a, user["username"], status)
-    col_st.selectbox("Status", opts, index=opts.index(status), key=key, label_visibility="collapsed",
-                     format_func=lambda k: collab.STATUSES[k], on_change=status_changed, args=(sid,),
-                     disabled=not can_edit, help=None if can_edit else f"Only {owner} or the leader can change it.")
-    title = esc(s["title"])
-    meta = []
+    shown = shown_status(s, subs, a)
+
+    html(f"<div style='font-size:1.15rem;font-weight:700;line-height:1.3'>{esc(s['title'])}</div>"
+         f"<div style='margin:6px 0 2px'>{chip(icon(STATUS_ICON[shown], size='1em') + ' ' + STATUS_TEXT[shown], STATUS_COLOR[shown])} "
+         + (neutral_chip(s['phase']) if s.get("phase") else "") + "</div>")
     if status == "blocked":
-        meta.append(f"<span style='color:{STATUS_COLOR['blocked']}'>{icon('block', size='1em')} Blocked: "
-                    f"{esc(s.get('blocked_reason') or '')}</span>")
-    elif status == "review":
-        meta.append(f"<span style='color:{STATUS_COLOR['review']}'>{icon('rate_review', size='1em')} Waiting for "
-                    f"review by {esc(collab.reviewer_of(a))}</span>")
-    if status != "done" and a["is_group"]:                  # hand-offs only matter in group work
-        for t, who in collab.waiting_for(s, subs, a, a["roles"])[:2]:
-            meta.append(f"<span class='stm-muted'>{icon('hourglass_top', size='1em')} Waiting for “{esc(t)}” "
-                        f"({esc(who)})</span>")
-    col_t.markdown(f"<div title='{esc(s.get('description') or '')}' style='line-height:1.35'>"
-                   + (f"<s class='stm-muted'>{title}</s>" if status == "done" else f"<span>{title}</span>")
-                   + "".join(f"<div style='font-size:0.75rem;margin-top:2px'>{m}</div>" for m in meta) + "</div>",
-                   unsafe_allow_html=True)
-    if st.session_state.get("block_pending") == sid:          # 'Blocked' needs a reason before it is saved
-        with col_t.container():
-            reason = st.text_input("Why is it blocked?", key=f"why_{sid}", placeholder="e.g. waiting for the ERD")
-            b1, b2 = st.columns(2)
-            if b1.button("Save", key=f"why_ok_{sid}", type="primary", width="stretch"):
+        st.error(f"Blocked: {s.get('blocked_reason') or ''}", icon=":material/warning:")
+
+    def go(new, reason=None):
+        try:
+            final = collab.set_status(sid, new, user, reason)
+            if final != new:
+                st.session_state["flash"] = "Sent to the reviewer — it becomes Done when they approve it."
+        except ValueError as e:
+            st.session_state["flash_err"] = str(e)
+        st.session_state.pop("dlg_block", None)
+        st.rerun()
+
+    # ---- status actions
+    if can_edit and status != "done":
+        with st.container(horizontal=True, gap="small"):
+            if status in ("todo", "blocked") and st.button("Start", icon=":material/play_arrow:", key="dlg_start",
+                                                           type="primary"):
+                go("in_progress")
+            if status in ("todo", "in_progress", "blocked"):
+                if a["is_group"] and not is_reviewer:
+                    if st.button("Submit for review", icon=":material/rate_review:", key="dlg_review",
+                                 type="primary" if status == "in_progress" else "secondary"):
+                        go("review")
+                elif st.button("Mark done", icon=":material/check:", key="dlg_done",
+                               type="primary" if status == "in_progress" else "secondary"):
+                    go("done")
+            if status != "blocked" and st.button("Mark blocked", icon=":material/warning:", key="dlg_block_btn"):
+                st.session_state["dlg_block"] = sid
+                st.rerun()
+        if st.session_state.get("dlg_block") == sid:
+            reason = st.text_input("Why is it blocked?", key="dlg_reason", placeholder="e.g. waiting for the ERD")
+            if st.button("Save as blocked", key="dlg_block_ok", type="primary"):
+                if reason.strip():
+                    go("blocked", reason)
+                st.error("Say why the step is blocked.")
+    elif can_edit and status == "done" and st.button("Reopen", icon=":material/undo:", key="dlg_reopen"):
+        go("in_progress")
+    if status == "review" and is_reviewer:
+        with st.container(horizontal=True, gap="small"):
+            if st.button("Approve", icon=":material/check:", key="dlg_ok", type="primary"):
+                collab.approve(sid, user)
+                st.rerun()
+            if st.button("Request changes", icon=":material/undo:", key="dlg_chg"):
+                st.session_state["dlg_changes"] = sid
+                st.rerun()
+        if st.session_state.get("dlg_changes") == sid:
+            note = st.text_area("What should change?", key="dlg_note")
+            if st.button("Send back", key="dlg_chg_go", type="primary"):
                 try:
-                    collab.set_status(sid, "blocked", user, reason)
-                    st.session_state.pop("block_pending", None)
+                    collab.request_changes(sid, user, note)
+                    st.session_state.pop("dlg_changes", None)
                     st.rerun()
                 except ValueError as e:
                     st.error(str(e))
-            if b2.button("Cancel", key=f"why_no_{sid}", width="stretch"):
-                st.session_state.pop("block_pending", None)
-                st.rerun()
-    if status == "review" and user["username"] == collab.reviewer_of(a):
-        with col_t.container(horizontal=True, gap="small"):
-            if st.button("Approve", key=f"ok_{sid}", icon=":material/check:", type="primary"):
-                collab.approve(sid, user)
-                st.rerun()
-            with st.popover("Request changes", icon=":material/undo:"):
-                note = st.text_area("What should change?", key=f"chg_{sid}")
-                if st.button("Send back", key=f"chg_go_{sid}", type="primary"):
-                    try:
-                        collab.request_changes(sid, user, note)
-                        st.rerun()
-                    except ValueError as e:
-                        st.error(str(e))
-    if s.get("role"):
-        who = "you" if s["role"] in a["my_roles"] else (collab.member_map(a["roles"]).get(s["role"]) or "unassigned")
-        short_role = s["role"].split(" — ")[0] if len(s["role"]) > 22 else s["role"]
-        col_role.markdown(neutral_chip(f"{short_role} · {who}"), unsafe_allow_html=True)
-    col_h.markdown(f"<div class='stm-muted' style='text-align:right'>{s['est_hours']:g} h</div>",
-                   unsafe_allow_html=True)
-    col_due.markdown(f"<div style='text-align:right'>{due_chip(s)}</div>", unsafe_allow_html=True)
-    n = counts.get(sid, 0)
-    with col_c.popover(str(n) if n else "", icon=":material/chat_bubble_outline:", help="Comments"):
-        comments_thread(s)
-    # the creator can split any step; a teammate can split the steps of their own role
-    if (a["is_owner"] or s.get("role") in a["my_roles"]) and status != "done" and s["est_hours"] >= 1 and \
-            col_split.button("", icon=":material/call_split:", key=f"split_{sid}", type="tertiary",
-                             help="Break down further — split this step into 2–6 smaller steps "
-                                  "(same role, same total hours)"):
-        with st.spinner("AI is splitting the step — this usually takes under a minute" if llm_available()
-                        else "Splitting the step…"):
-            new, how, err = break_down_step(s, a["title"], a.get("description") or "")
-        db.replace_subtask(sid, new)
-        collab.log(a["id"], user, f"split “{s['title']}” into {len(new)} steps")
-        st.session_state["flash"] = (f"Split “{s['title']}” into {len(new)} steps"
-                                     + (f" (AI · {how})." if how != "rules" else
-                                        f" of equal size (AI unavailable{': ' + err if err else ''})."))
-        st.rerun()
+
+    # ---- details
+    due = date.fromisoformat(s["planned_due"])
+    rows = [("What 'done' looks like", esc(s.get("description") or "—")),
+            ("Owner", f"{avatar(owner, s.get('role'))} {esc(owner)}" + (f" · {esc(s['role'])}" if s.get("role") else "")),
+            ("Due", f"{esc(semester.deadline_text(due, assignment_semester(a, user)))} {due_chip(s)}"),
+            ("Estimated", f"{s['est_hours']:g} h")]
+    html("<div style='margin-top:10px'>" + "".join(
+        f"<div style='display:flex;gap:12px;padding:5px 0;border-top:1px solid {c['border']};font-size:0.88rem'>"
+        f"<span class='stm-muted' style='min-width:150px'>{k}</span><span>{v}</span></div>" for k, v in rows) + "</div>")
+
+    by_id = {x["id"]: x for x in subs}
+
+    def dep_line(x):
+        st_ = shown_status(x, subs, a)
+        return (f"<div style='padding:3px 0;font-size:0.86rem'>{icon(STATUS_ICON[st_], STATUS_COLOR[st_], '1em')} "
+                f"{esc(x['title'])} <span class='stm-muted'>· {esc(STATUS_TEXT[st_])} · "
+                f"{esc(collab.owner_of_step(x, a, a['roles']))}</span></div>")
+
+    deps = [by_id[d] for d in collab.dep_ids(s) if d in by_id]
+    unlocks = [x for x in subs if sid in collab.dep_ids(x)]
+    d1, d2 = st.columns(2)
+    d1.markdown("**Depends on**<br>" + ("".join(dep_line(x) for x in deps) or
+                                         "<span class='stm-muted'>Nothing — can start any time</span>"),
+                unsafe_allow_html=True)
+    d2.markdown("**Unlocks**<br>" + ("".join(dep_line(x) for x in unlocks) or
+                                      "<span class='stm-muted'>No step waits for this one</span>"),
+                unsafe_allow_html=True)
+
+    # ---- comments
+    st.markdown("**Comments**")
+    comments_thread(s, title=False)
+
+    # ---- more actions
+    with st.container(horizontal=True, gap="small"):
+        if (a["is_owner"] or s.get("role") in a["my_roles"]) and status != "done" and s["est_hours"] >= 1 and \
+                st.button("Break down further", icon=":material/call_split:", key="dlg_split"):
+            with st.spinner("AI is splitting the step — this usually takes under a minute" if llm_available()
+                            else "Splitting the step…"):
+                new, how, err = break_down_step(s, a["title"], a.get("description") or "")
+            db.replace_subtask(sid, new)
+            collab.log(a["id"], user, f"split “{s['title']}” into {len(new)} steps")
+            st.session_state["flash"] = (f"Split “{s['title']}” into {len(new)} steps"
+                                         + (f" (AI · {how})." if how != "rules" else
+                                            f" of equal size (AI unavailable{': ' + err if err else ''})."))
+            close_step()
+            st.rerun()
+        if a["is_owner"] and st.button("Edit assignment", icon=":material/edit:", key="dlg_edit"):
+            st.session_state[f"editing_{a['id']}"] = True
+            st.session_state.setdefault("mt_open", {})[a["id"]] = True
+            close_step()
+            st.rerun()
+    if a["is_group"] and is_leader and a["roles"]:
+        names = [r["name"] for r in a["roles"]]
+        r1, r2 = st.columns([3, 1], vertical_alignment="bottom")
+        to = r1.selectbox("Reassign to", names, index=names.index(s["role"]) if s.get("role") in names else 0,
+                          key="dlg_role", format_func=lambda n: f"{n} · {collab.member_map(a['roles']).get(n) or 'open'}")
+        if r2.button("Reassign", icon=":material/swap_horiz:", key="dlg_reassign", width="stretch",
+                     disabled=to == s.get("role")):
+            collab.reassign_step(sid, to, user)
+            st.rerun()
 
 
-def comments_thread(s: dict):
+def comments_thread(s: dict, title: bool = True):
     """Comments under a step: @username mentions notify that member; links are fine, no file uploads."""
-    st.markdown(f"**{s['title']}**")
+    if title:
+        st.markdown(f"**{s['title']}**")
     for cm in collab.list_comments(s["id"]):
         st.caption(f"{cm['username']} · {cm['created_at'][:16].replace('T', ' ')}")
         st.markdown(cm["body"])                       # markdown: links work, raw HTML is not rendered
+    if not collab.list_comments(s["id"]):
+        st.caption("No comments yet.")
     with st.form(f"cm_{s['id']}", clear_on_submit=True, border=False):
         body = st.text_area("Add a comment", placeholder="Type @username to notify a teammate. Links are fine.",
                             label_visibility="collapsed")
@@ -275,8 +349,9 @@ def due_chip(s: dict) -> str:
     if due < today:
         n = (today - due).days
         return chip(f"{n} day{'s' if n != 1 else ''} late", risk_color("High"))
-    if due == today:
-        return chip("Today", c["primary"])
+    if (due - today).days <= 2:                                  # due within 2 days: amber
+        return chip("Today" if due == today else "Tomorrow" if (due - today).days == 1 else f"{due:%a %d %b}",
+                    risk_color("Medium"))
     return neutral_chip(f"{due:%a %d %b}")
 
 
@@ -356,20 +431,12 @@ for rank, a in enumerate(shown, start=1):
             st.session_state[f"editing_{a['id']}"] = False
             st.rerun()
 
-        right_text = (f"Your part: {done} of {len(mine)} steps · {r['remaining_h']:g} h left" if partial
-                      else f"{r['remaining_h']:g} h left")
-        html(f"<div style='display:flex;justify-content:space-between;font-size:0.8rem;margin:2px 0 5px'>"
-             f"<span><b>{r['progress']:.0%}</b> complete</span><span class='stm-muted'>{right_text}</span></div>"
-             + bar(r["progress"], height=6))
-        extra = [f"Started {start_of(a):%d %b}"]
-        if r["level"] != "Done":
-            extra.append(f"priority score {a['priority']:.2f}")
-        if partial:
-            team_h = sum(s["est_hours"] for s in subs) or 1
-            extra.append(f"whole team {sum(s['est_hours'] for s in subs if s['status'] == 'done') / team_h:.0%} done")
-        if a["my_roles"]:
-            extra.append("your role: " + ", ".join(sorted(a["my_roles"])))
-        html(f"<div class='stm-muted' style='font-size:0.75rem;margin-top:6px'>{' · '.join(extra)}</div>")
+        # one short meta line: "Your part: 0 of 6 steps · 14 h left · You: Project Manager"
+        meta = (f"{'Your part: ' if a['is_group'] else ''}{done} of {len(mine)} steps · {r['remaining_h']:g} h left"
+                + (f" · You: {', '.join(sorted(a['my_roles']))}" if a["my_roles"] else ""))
+        html(f"<div style='display:flex;justify-content:space-between;gap:10px;font-size:0.8rem;margin:2px 0 5px'>"
+             f"<span><b>{r['progress']:.0%}</b> complete</span><span class='stm-muted stm-ellipsis'>{esc(meta)}</span>"
+             f"</div>" + bar(r["progress"], height=6))
         if why := why_line(a):
             html(f"<div class='stm-why' style='margin-top:8px'>{icon('info', size='1em')} {why}</div>")
 
@@ -377,17 +444,27 @@ for rank, a in enumerate(shown, start=1):
             edit_form(a)
             continue
 
-        counts = collab.comment_counts(a["id"])
-        grouped = any(s.get("phase") for s in subs)
+        steps_shown = subs if (scope == "team" or not a["is_group"]) else mine
+        if not steps_shown:
+            html("<div class='stm-muted' style='font-size:0.85rem;padding:6px 0'>No steps of yours here — switch to "
+                 "Whole team to see the others.</div>")
+        grouped = any(s.get("phase") for s in steps_shown)
         last_phase = None
-        for s in subs:
+        for s in steps_shown:
             if grouped and (s.get("phase") or "Other") != last_phase:      # phase as a group header
                 last_phase = s.get("phase") or "Other"
-                in_phase = [x for x in subs if (x.get("phase") or "Other") == last_phase]
+                in_phase = [x for x in steps_shown if (x.get("phase") or "Other") == last_phase]
                 html(f"<div class='stm-phase'><span>{esc(last_phase)}</span><span class='stm-muted'>"
                      f"{sum(x['status'] == 'done' for x in in_phase)} of {len(in_phase)} done</span></div>")
-            step_row(a, s, subs, counts)
+            step_row(a, s, subs)
 
         if not a["is_owner"]:
             html(f"<div class='stm-muted' style='font-size:0.75rem;margin-top:4px'>Only {esc(a['owner'])} (who created "
                  "it) can edit or delete this assignment. You can update and split the steps of your own role.</div>")
+
+if sid := st.session_state.get("open_step"):
+    found = next(((a, x) for a in items for x in a["subtasks"] if x["id"] == sid), None)
+    if found:
+        step_dialog(*found)
+    else:
+        close_step()
