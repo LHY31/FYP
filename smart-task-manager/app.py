@@ -4,7 +4,7 @@ from pathlib import Path
 import streamlit as st
 
 from core import db
-from core.ui import MODULE_PALETTE, colors, current_user, is_dark, mode, risk_color
+from core.ui import esc, MODULE_PALETTE, colors, current_user, is_dark, mode, risk_color
 
 ASSETS = Path(__file__).parent / "assets"
 st.set_page_config(page_title="Smart Task Manager", page_icon=str(ASSETS / "icon.svg"), layout="wide")
@@ -39,6 +39,11 @@ h1, h2, h3, h4 {{letter-spacing: -0.015em;}}
 .stm-muted {{color: {c['muted']}; font-size: 0.82rem;}}
 .stm-section {{display:flex; justify-content:space-between; align-items:center; font-weight:650;
               font-size:1.02rem; margin: 2px 0 6px;}}
+.stm-phase {{display:flex; justify-content:space-between; align-items:baseline; margin:14px 0 4px;
+             font-size:0.72rem; font-weight:700; letter-spacing:.05em; text-transform:uppercase; color:{c['primary']};
+             border-bottom:1px solid {c['border']}; padding-bottom:3px;}}
+.stm-phase .stm-muted {{text-transform:none; letter-spacing:0; font-weight:500;}}
+[class*="st-key-split_"] button {{min-height:0; height:28px; padding:0 6px;}}
 .stm-chip {{display:inline-block; padding:1px 8px; border-radius:999px; font-weight:600; line-height:1.55;
            white-space:nowrap; vertical-align:middle;}}
 .stm-icon {{font-family:'Material Symbols Rounded'; font-weight:normal; font-style:normal; line-height:1;
@@ -56,7 +61,7 @@ h1, h2, h3, h4 {{letter-spacing: -0.015em;}}
 /* Streamlit gives HTML-only markdown a -16px bottom margin; inside the week strip that overlaps the checkbox */
 [class*="st-key-mod"] [data-testid="stMarkdownContainer"],
 [class*="st-key-day-"] [data-testid="stMarkdownContainer"] {{margin-bottom: 0 !important;}}
-[class*="st-key-mod"] label p {{font-size: 0.78rem; line-height: 1.3; overflow-wrap: break-word; hyphens: auto;}}
+[class*="st-key-mod"] label p {{font-size: 0.78rem; line-height: 1.3; word-break: normal; overflow-wrap: break-word; hyphens: manual;}}
 .stm-dayhead {{display:flex; justify-content:space-between; align-items:baseline; font-size:0.66rem;
               font-weight:700; letter-spacing:.04em; color:{c['muted']};}}
 .stm-ellipsis {{white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}}
@@ -97,8 +102,8 @@ else:
         risk = (f"<div style='color:{risk_color(user['risk_level'])};font-size:0.75rem;font-weight:600'>"
                 f"{user['risk_level']} deadline risk</div>") if user.get("risk_level") else \
             f"<div style='color:{colors()['muted']};font-size:0.75rem'>Profile not filled in</div>"
-        st.markdown(f"<div class='stm-user'><div class='stm-avatar'>{initials[:2]}</div>"
-                    f"<div><div style='font-weight:600;font-size:0.88rem'>{user['username']}</div>{risk}</div></div>",
+        st.markdown(f"<div class='stm-user'><div class='stm-avatar'>{esc(initials[:2])}</div>"
+                    f"<div><div style='font-weight:600;font-size:0.88rem'>{esc(user['username'])}</div>{risk}</div></div>",
                     unsafe_allow_html=True)
         if st.button("Sign out", icon=":material/logout:", type="tertiary"):
             st.session_state.clear()

@@ -12,6 +12,8 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from core import clock
+
 MODEL_DIR = Path(__file__).resolve().parent.parent / "models"
 
 # Friendly wording for the onboarding questionnaire and explanations
@@ -93,7 +95,7 @@ def explain(answers: dict, top_n: int = 3) -> dict:
 def task_risk(student_probs: dict | None, subtasks: list[dict], deadline: date, daily_hours: float,
               today: date | None = None) -> dict:
     """Combine the ML student risk with task factors -> score 0..1 and level."""
-    today = today or date.today()
+    today = today or clock.today()
     days_left = (deadline - today).days
     todo = [s for s in subtasks if s["status"] != "done"]
     total_h = sum(s["est_hours"] for s in subtasks) or 1

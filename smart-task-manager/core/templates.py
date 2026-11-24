@@ -1,6 +1,6 @@
 """Rule-based task templates: fallback when the LLM is unavailable, or chosen by the user.
 
-Each step has a share of the total estimated hours. When a guideline PDF has a marking scheme, the plan is
+Each step has a share of the total estimated hours. When a guideline (PDF or Word) has a marking scheme, the plan is
 built from its marking components instead (build_from_rubric).
 """
 import re
@@ -124,7 +124,7 @@ ROLE_SKILLS = {
 
 
 def assign_roles(subtasks: list[dict], roles: list[str]) -> list[dict]:
-    """Give each step to the role whose skills match it best, keeping the hours fair.
+    """Give each step without a role to the role whose skills match it best, keeping the hours fair.
 
     A role that already has its fair share of hours does not get another matching step;
     steps nobody matches go to whoever has the fewest hours so far.
@@ -141,7 +141,12 @@ def assign_roles(subtasks: list[dict], roles: list[str]) -> list[dict]:
                 for kw in kws]
 
     role_skills = {r: skills(r) for r in roles}
+    for s in subtasks:                                   # steps that already have a valid role keep it
+        if s.get("role") in load:
+            load[s["role"]] += float(s["est_hours"])
     for s in subtasks:
+        if s.get("role") in load:
+            continue
         text = f"{s['title']} {s.get('description', '')}".lower()
         scored = sorted(roles, key=lambda r: (-sum(kw in text for kw in role_skills[r]), load[r]))
         best = scored[0]
@@ -193,6 +198,8 @@ def find_marking_components(text: str) -> list[dict]:
             if not m:
                 continue
             name = _LABEL.sub("", _LEAD.sub("", m.group("name"))).strip(" -–—:=()[].\t")
+            if name.count("(") > name.count(")"):              # 'Presentation (system demo) (20%)'
+                name += ")"
             marks = float(m.group("marks"))
             words = name.split()
             if not (3 <= len(name) <= 80) or not 0 < marks <= 100 or len(words) > 10 \
@@ -200,7 +207,47 @@ def find_marking_components(text: str) -> list[dict]:
                 continue
             seen.add(name.lower())
             found.append({"name": name[0].upper() + name[1:], "marks": marks})
+    if len(found) < 2:
+        found = _merge_components(found, _marking_blocks(text or ""))
     return found if 2 <= len(found) <= 15 else []
+
+
+_BLOCK_HEAD = re.compile(r"^\s*(\d{1,2})[.)]?\s+([A-Za-z][^%]{2,70}?)\s*(?:(\d{1,3}(?:\.\d+)?)\s*(%|marks?))?\s*$", re.I)
+_LONE_MARK = re.compile(r"^\s*(\d{1,3}(?:\.\d+)?)\s*(%|marks?)\s*$", re.I)
+_SUB_ITEM = re.compile(r"^\s*\(?[a-z][.)]\s+(.{2,80})$")
+
+
+def _marking_blocks(text: str) -> list[dict]:
+    """Marking tables that a PDF splits over several lines:
+        1 Design / a) ER Model / b) Constraints ... / 30%
+    A numbered heading, optional a) b) sub-items, then a line holding only the marks."""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    start = next((i for i, l in enumerate(lines)
+                  if re.search(r"(?i)assessment criteria|marking (scheme|criteria|rubric|guide)|marks allocated", l)), None)
+    if start is None:
+        return []
+    out, cur = [], None
+    for l in lines[start + 1:start + 80]:
+        head = _BLOCK_HEAD.match(l)
+        if head and not _IGNORE.search(l):
+            cur = {"name": head.group(2).strip(" -–:"), "marks": None, "parts": []}
+            out.append(cur)
+            if head.group(3):
+                cur["marks"] = float(head.group(3))
+            continue
+        if cur is None:
+            continue
+        lone = _LONE_MARK.match(l)
+        if lone and cur["marks"] is None:
+            cur["marks"] = float(lone.group(1))
+        elif (sub := _SUB_ITEM.match(l)) and cur["marks"] is None:
+            cur["parts"].append(sub.group(1).strip())
+    return [{"name": c["name"][0].upper() + c["name"][1:], "marks": c["marks"], "parts": c["parts"]}
+            for c in out if c["marks"] and 0 < c["marks"] <= 100 and re.search(r"[A-Za-z]{3}", c["name"])]
+
+
+def _merge_components(a: list[dict], b: list[dict]) -> list[dict]:
+    return b if len(b) >= 2 else a          # the table read is complete; line matches would only duplicate it
 
 
 def build_from_rubric(components: list[dict], total_hours: float) -> list[dict]:
@@ -216,7 +263,8 @@ def build_from_rubric(components: list[dict], total_hours: float) -> list[dict]:
     for c in components:
         share = c["marks"] / total_marks
         steps.append({"title": f"Complete: {c['name']}"[:120],
-                      "description": f"Worth {c['marks']:g} marks ({share:.0%} of the grade).",
+                      "description": f"Worth {c['marks']:g} marks ({share:.0%} of the grade)."
+                                     + (f" Covers: {'; '.join(c['parts'])}." if c.get("parts") else ""),
                       "est_hours": h(total_hours * 0.85 * share)})
     steps.append({"title": "Review against the rubric, format and submit",
                   "description": "Tick off every rubric item, fix formatting and references, then submit.",
@@ -224,10 +272,340 @@ def build_from_rubric(components: list[dict], total_hours: float) -> list[dict]:
     return steps
 
 
-def plan_from_guideline(guideline_text: str | None, fallback_template: str, total_hours: float | None):
-    """Rubric-based plan if the guideline has a marking scheme, else the template. Returns (steps, n_components)."""
-    comps = find_marking_components(guideline_text) if guideline_text else []
+# ---------------- phases, step size, per-member plans ----------------
+PHASES = ["Prepare", "Design", "Implementation", "Documentation & presentation"]
+MAX_STEP_HOURS = 6
+_PHASE_WORDS = [  # checked in this order; first match wins
+    ("Prepare", r"\b(read|understand|brief|agree|kick-?off|form (the )?group|roles?\b|workload matrix|set ?up)"),
+    ("Documentation & presentation", r"\b(reflection|rehears|present|slides?|demo|viva|submit|submission|proofread|"
+                                      r"format|referenc|final check|document|report|review against|polish)"),
+    ("Design", r"\b(design|erd|entity|schema|wireframe|outline|literature|research|requirements?|analy[sz]e|"
+               r"strateg|plan the|model|storyboard|methodology)"),
+    ("Implementation", r"\b(implement|build|develop|code|program|test|quer(y|ies)|trigger|procedure|function|"
+                       r"data|draft|write|create|experiment|evaluat|complete|integrat)"),
+]
+
+
+def guess_phase(title: str, description: str = "") -> str:
+    text = f"{title} {description}".lower()
+    for phase, pattern in _PHASE_WORDS:
+        if re.search(pattern, title.lower()):
+            return phase
+    for phase, pattern in _PHASE_WORDS:
+        if re.search(pattern, text):
+            return phase
+    return "Implementation"
+
+
+def normalise_phase(phase) -> str | None:
+    p = str(phase or "").strip()
+    if not p:
+        return None
+    for known in PHASES:
+        if p.lower() == known.lower() or p.lower().split()[0] == known.lower().split()[0]:
+            return known
+    return p[:40]
+
+
+def order_by_phase(steps: list[dict]) -> list[dict]:
+    """Give every step a phase and group the steps by phase (Prepare -> Design -> Implementation ->
+    Documentation & presentation, unknown phases after them), keeping the order inside each phase."""
+    for s in steps:
+        s["phase"] = normalise_phase(s.get("phase")) or guess_phase(s["title"], s.get("description") or "")
+    order = PHASES + [p for p in dict.fromkeys(s["phase"] for s in steps) if p not in PHASES]
+    return sorted(steps, key=lambda s: order.index(s["phase"]))
+
+
+def _half(x: float) -> float:
+    return max(0.5, round(x * 2) / 2)
+
+
+def split_long_steps(steps: list[dict], max_hours: float = MAX_STEP_HOURS) -> list[dict]:
+    """Steps longer than max_hours become 'Title (part 1 of 2)', ... with the hours shared out."""
+    out = []
+    for s in steps:
+        h = float(s["est_hours"])
+        if h <= max_hours:
+            out.append(s)
+            continue
+        n = int(-(-h // max_hours))
+        parts = [_half(h / n)] * n
+        parts[-1] = max(0.5, round((h - sum(parts[:-1])) * 2) / 2)
+        for k, ph in enumerate(parts, 1):
+            out.append({**s, "title": f"{s['title']} (part {k} of {n})"[:120], "est_hours": ph})
+    return out
+
+
+_MEMBER_HEAD = re.compile(r"^\s*Member\s+(\d{1,2})\s*[—–\-:]+\s*(.{3,80}?)\s*$", re.I)
+_ROMAN_ITEM = re.compile(r"^\s*(?:\(?[ivx]{1,5}[.)]|\d{1,2}[.)])\s+\S", re.I)
+_EACH_MEMBER = re.compile(r"(?i)\beach\s+(?:of\s+the\s+\w+\s+)?(?:group\s+)?members?\s+"
+                          r"(?:must|is required to|are required to|should|will|has to|needs? to)\s+([^.]{5,200})")
+
+
+def find_member_sections(text: str) -> list[dict]:
+    """'Member 1 — Reservations and room availability' sections -> [{n, area, items}] (items = numbered tasks)."""
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    found, cur = {}, None
+    for l in lines:
+        head = _MEMBER_HEAD.match(l)
+        if head:
+            n = int(head.group(1))
+            area = re.sub(r"\s+", " ", head.group(2)).strip(" -–—:")
+            cur = found.setdefault(n, {"n": n, "area": area[0].upper() + area[1:], "items": 0})
+            continue
+        if re.match(r"(?i)^(assessment|marking|submission|appendix)\b", l):
+            cur = None
+        elif cur is not None and _ROMAN_ITEM.match(l):
+            cur["items"] += 1
+    members = [found[k] for k in sorted(found)]
+    if len(members) < 2:
+        return []
+    first = next((i for i, l in enumerate(lines) if _MEMBER_HEAD.match(l)), 0)
+    noun = "queries" if re.search(r"(?i)quer(y|ies)", " ".join(lines[max(0, first - 6):first + 4])) else "tasks"
+    for m in members:
+        m["noun"] = noun
+    return members
+
+
+def member_role_names(text: str) -> list[str]:
+    return [f"Member {m['n']} — {m['area']}" for m in find_member_sections(text)]
+
+
+# A per-member TASK starts with a verb that produces something. Rules such as "each member will be assessed
+# individually", "should attend the presentation" or "must contribute equally" are not tasks and are skipped.
+_TASK_VERBS = re.compile(r"(?i)^(?:also\s+|individually\s+|then\s+)?(produce|design|create|develop|implement|write|"
+                         r"build|prepare|submit|document|deliver|propose|provide|conduct|perform|complete|code|"
+                         r"program|construct|draw|model|analy[sz]e|evaluate|test|record|research|plan|choose|select|"
+                         r"identify|present|demonstrate|explain|justify|compile)\b")
+
+
+def find_each_member_tasks(text: str) -> list[str]:
+    """Clauses from sentences like 'Each member must design one constraint, one stored procedure and one trigger'."""
+    flat = re.sub(r"\s+", " ", text or "")
+    out = []
+    for m in _EACH_MEMBER.finditer(flat):
+        clause = re.sub(r"\s*\(.*?\)", "", m.group(1)).strip(" ,;:")
+        if not _TASK_VERBS.match(clause):
+            continue
+        clause = re.split(r"(?i)\s+to support\b|\s+which\b|\s+so that\b", clause)[0]
+        words = clause.split()
+        if len(words) >= 2 and clause.lower() not in {c.lower() for c in out}:
+            out.append(" ".join(words[:12]))
+    return out
+
+
+def _task_hours(clause: str, design: bool = False) -> float:
+    """Rough hours for one member's 'each member must ...' task: designing/documenting is quicker than building."""
+    c = clause.lower()
+    items = len(re.findall(r"\bone\b|\ba\b|\ban\b", c)) or 1
+    return float(min(MAX_STEP_HOURS, max(2, (items + 1) if design else 1.5 * items + 1)))
+
+
+def _short_clause(clause: str) -> str:
+    """'design one constraint, one stored procedure and one trigger' -> 'Design constraint, stored procedure and
+    trigger' (shorter step names that still say everything)."""
+    c = re.sub(r"(?i)\b(one|a|an)\s+", "", clause).strip()
+    return c[0].upper() + c[1:] if c else c
+
+
+MAX_GROUP_STEPS = 35
+
+
+def build_member_plan(text: str, roles: list[str] | None, total_hours: float | None) -> list[dict]:
+    """Rule-based plan for briefs that give each member their own area ('Member 1 — ...')."""
+    members = find_member_sections(text)
+    names = list(roles or [])
+    role_of = {m["n"]: (names[i] if i < len(names) else f"Member {m['n']} — {m['area']}")
+               for i, m in enumerate(members)}
+    short = {m["n"]: f"Member {m['n']}" for m in members}
+    steps = [
+        {"phase": "Prepare", "title": "Read the brief and agree who does what",
+         "description": "Everyone reads the brief and marking criteria; each member confirms their area.",
+         "est_hours": 1.5, "role": role_of[members[0]["n"]]},
+        {"phase": "Prepare", "title": "Draft the workload matrix",
+         "description": "Table of who does which part; all members agree and sign it off.",
+         "est_hours": 1.0, "role": role_of[members[0]["n"]]},
+    ]
+    comps = find_marking_components(text)
+    group_pool = 3.0 * len(members)
+    total_marks = sum(c["marks"] for c in comps if not re.search(r"(?i)present|demo|viva", c["name"])) or 1
+    shared = []
+    for c in comps:
+        if re.search(r"(?i)present|demo|viva", c["name"]):
+            continue                                   # covered by the rehearsal step
+        shared.append({"title": f"Complete together: {c['name']}"[:120],
+                       "description": f"Shared group work, worth {c['marks']:g} marks."
+                                      + (f" Covers: {'; '.join(c.get('parts') or [])}." if c.get("parts") else ""),
+                       "est_hours": _half(group_pool * c["marks"] / total_marks)})
+    steps += split_long_steps(shared)
+    per_member = {m["n"]: [] for m in members}         # each member's own "each member must ..." steps
+    for clause in find_each_member_tasks(text):
+        phase = guess_phase(clause)
+        for m in members:
+            per_member[m["n"]].append({"phase": phase, "title": _short_clause(clause),
+                                       "description": f"Required from every member (brief: \"each member must "
+                                                      f"{clause}\").",
+                                       "est_hours": _task_hours(clause, design=phase == "Design")})
+        # designing something now means building it later: add the matching implementation step (dependency order)
+        if re.match(r"(?i)design\b", clause) and re.search(r"(?i)constraint|trigger|procedure|function|table", clause):
+            what = _short_clause(re.sub(r"(?i)^design\s+", "", clause))
+            for m in members:
+                per_member[m["n"]].append({"phase": "Implementation", "title": f"Implement and test {what[0].lower()}{what[1:]}",
+                                           "description": "Working code with test cases; you can explain why it is "
+                                                          "built this way.",
+                                           "est_hours": _task_hours(clause)})
+    # too many steps for a group plan? combine each member's small steps of the same phase (same for everyone)
+    fixed = len(steps) + 6 + len(members) * 2               # shared + documentation/presentation + queries/reflection
+    if fixed + sum(len(v) for v in per_member.values()) > MAX_GROUP_STEPS:
+        for n, own in per_member.items():
+            merged = []
+            for st in own:
+                last = merged[-1] if merged else None
+                if last and last["phase"] == st["phase"] and last["est_hours"] + st["est_hours"] <= MAX_STEP_HOURS:
+                    last["title"] = f"{last['title']}; {st['title'][0].lower()}{st['title'][1:]}"
+                    last["est_hours"] += st["est_hours"]
+                    last["description"] = "Required from every member (see the brief)."
+                else:
+                    merged.append(dict(st))
+            per_member[n] = merged
+    for m in members:
+        for st in per_member[m["n"]]:
+            steps.append({**st, "title": f"{short[m['n']]}: {st['title']}"[:120], "role": role_of[m["n"]]})
+    for m in members:
+        q, noun = m["items"], m.get("noun", "tasks")
+        steps.append({"phase": "Implementation",
+                      "title": f"{short[m['n']]}: Write the {q or ''} {noun} — {m['area'].lower()}".replace("  ", " "),
+                      "description": f"All numbered {noun} in the '{m['area']}' section, tested with the test data "
+                                     "and explained.",
+                      "est_hours": float(min(MAX_STEP_HOURS, max(3, q))) if q else 4.0, "role": role_of[m["n"]]})
+    steps += [
+        {"phase": "Implementation", "title": "Integrate everyone's work and run a full test",
+         "description": "One script/database with all parts; test data loads and every part runs.",
+         "est_hours": 3.0},
+        *[{"phase": "Documentation & presentation", "title": f"{short[m['n']]}: Write personal reflection",
+           "description": "Your own reflection on your part, your role and effort.",
+           "est_hours": 2.0, "role": role_of[m["n"]]} for m in members],
+        {"phase": "Documentation & presentation", "title": "Compile documentation and sign the workload matrix",
+         "description": "Merge all sections, final workload matrix signed by every member.", "est_hours": 2.0},
+        {"phase": "Documentation & presentation", "title": "Rehearse the presentation and demo",
+         "description": "Full run-through; every member can explain their own part.", "est_hours": 2.0},
+        {"phase": "Documentation & presentation", "title": "Final check and submit",
+         "description": "Check against the brief and marking criteria, then submit documentation and files.",
+         "est_hours": 1.0},
+    ]
+    steps = order_by_phase(split_long_steps(steps))
+    if total_hours:                                     # scale to the expected total, keeping the 6 h cap
+        f = total_hours / (sum(s["est_hours"] for s in steps) or 1)
+        for s in steps:
+            s["est_hours"] = min(MAX_STEP_HOURS, _half(s["est_hours"] * f))
+    return assign_roles(steps, list(role_of.values()))
+
+
+def plan_from_guideline(guideline_text: str | None, fallback_template: str, total_hours: float | None,
+                        roles: list[str] | None = None):
+    """Rule-based plan. Returns (steps, kind, n):
+    kind 'members'  -> the brief has 'Member N' sections (n = number of members),
+    kind 'rubric'   -> built from the marking scheme (n = number of components),
+    kind 'template' -> the generic template (n = 0).
+    Every step has a phase and is at most MAX_STEP_HOURS long."""
+    text = guideline_text or ""
+    members = find_member_sections(text)
+    if members:
+        return build_member_plan(text, roles, total_hours), "members", len(members)
+    comps = find_marking_components(text) if text else []
     hours = total_hours or TEMPLATES[fallback_template]["default_hours"]
     if comps:
-        return build_from_rubric(comps, hours), len(comps)
-    return build_from_template(fallback_template, total_hours), 0
+        steps, kind, n = build_from_rubric(comps, hours), "rubric", len(comps)
+    else:
+        steps, kind, n = build_from_template(fallback_template, total_hours), "template", 0
+    return order_by_phase(split_long_steps(steps)), kind, n
+
+
+# ---------------- make sure per-member work really is per member (used after the AI plan) ----------------
+_STOP_WORDS = {"produce", "distinct", "design", "create", "write", "develop", "complete", "implement", "explain",
+               "one", "each", "their", "your", "with", "using", "and", "the", "for", "use", "own", "must"}
+
+
+def _keywords(text: str) -> set[str]:
+    return {w[:6] for w in re.findall(r"[a-z][a-z\-]{3,}", text.lower()) if w not in _STOP_WORDS}
+
+
+def _short_role(role: str) -> str:
+    return role.split(" — ")[0].strip()
+
+
+def _per_role(step: dict, title: str, roles: list[str], hours: float | None = None) -> list[dict]:
+    h = float(min(MAX_STEP_HOURS, max(1.0, hours if hours is not None else float(step["est_hours"]))))
+    return [{**step, "title": f"{_short_role(r)}: {title[0].upper() + title[1:]}"[:120], "role": r, "est_hours": h}
+            for r in roles]
+
+
+def ensure_member_steps(steps: list[dict], roles: list[str], text: str | None) -> list[dict]:
+    """The brief says 'each member must ...' or gives 'Member N' sections, but a model may still plan that work as
+    one shared step. Expand such steps into one step per role, and add any per-member work that is missing."""
+    if not roles or not text:
+        return steps
+    out = list(steps)
+
+    def has_step(role, keys):
+        return any(s.get("role") == role and keys & _keywords(f"{s['title']} {s.get('description', '')}")
+                   for s in out)
+
+    for clause in find_each_member_tasks(text):
+        keys = _keywords(clause)
+        if not keys or all(has_step(r, keys) for r in roles):
+            continue
+        matching = [s for s in out if keys & _keywords(s["title"]) and not re.match(r"(?i)member\s+\d", s["title"])]
+        if matching:
+            for s in matching:                         # one shared step -> one copy per member, same place
+                i = out.index(s)
+                title = re.sub(r"(?i)\b(individual|each member'?s?|all members'?)\s+", "", s["title"]).strip()
+                # one member's share, not the whole group's hours copied five times
+                out[i:i + 1] = _per_role(s, title, roles,
+                                         hours=_task_hours(clause, design=s.get("phase") == "Design"))
+        else:
+            for r in roles:
+                if not has_step(r, keys):
+                    out.append({"title": f"{_short_role(r)}: {clause[0].upper() + clause[1:]}"[:120],
+                                "description": f"Required from every member (brief: \"each member must {clause}\").",
+                                "est_hours": _task_hours(clause, design=guess_phase(clause) == "Design"), "role": r,
+                                "phase": guess_phase(clause)})
+    for s in [s for s in out if re.search(r"(?i)\bindividual\b|personal reflection", s["title"])
+              and not re.match(r"(?i)member\s+\d", s["title"])]:  # 'individual reflection reports' -> one each
+        i = out.index(s)
+        title = re.sub(r"(?i)\b(individual|each member'?s?|all members'?)\s+", "", s["title"]).strip()
+        title = re.sub(r"(?i)\b(reports|reflections)\b", lambda m: m.group(1)[:-1], title)
+        out[i:i + 1] = _per_role(s, title, roles, hours=min(float(s["est_hours"]), 2.0))
+    members = find_member_sections(text)
+    for i, m in enumerate(members):
+        if i >= len(roles):
+            break
+        r, keys = roles[i], _keywords(m["area"]) | ({"querie", "query"} if m.get("noun") == "queries" else set())
+        if not has_step(r, keys):
+            out.append({"phase": "Implementation",
+                        "title": f"{_short_role(r)}: Write the {m['items'] or ''} {m.get('noun', 'tasks')} — "
+                                 f"{m['area'].lower()}".replace("  ", " ")[:120],
+                        "description": f"All numbered {m.get('noun', 'tasks')} in the '{m['area']}' section.",
+                        "est_hours": float(min(MAX_STEP_HOURS, max(3, m["items"] or 4))), "role": r})
+    return compact_member_steps(order_by_phase(out))
+
+
+def compact_member_steps(steps: list[dict], limit: int = MAX_GROUP_STEPS) -> list[dict]:
+    """Over the limit? Combine each member's own small steps ('Member 2: ...') that sit next to each other in the
+    same phase, as long as the result stays within MAX_STEP_HOURS. Shared steps are left alone."""
+    if len(steps) <= limit:
+        return steps
+    prefix = re.compile(r"(?i)^(member\s+\d+)\s*:\s*")
+    out = []
+    for s in steps:
+        m = prefix.match(s["title"])
+        last = next((x for x in reversed(out) if x.get("role") == s.get("role")), None) if m else None
+        lm = prefix.match(last["title"]) if last else None
+        if (m and lm and last.get("phase") == s.get("phase") and lm.group(1).lower() == m.group(1).lower()
+                and float(last["est_hours"]) + float(s["est_hours"]) <= MAX_STEP_HOURS):
+            rest = prefix.sub("", s["title"])
+            last["title"] = f"{last['title']}; {rest[0].lower()}{rest[1:]}"[:160]
+            last["est_hours"] = float(last["est_hours"]) + float(s["est_hours"])
+            continue
+        out.append(dict(s))
+    return out

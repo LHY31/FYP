@@ -1,10 +1,20 @@
-"""SQLite database layer: users, assignments, subtasks and roles."""
+"""Database layer: users, assignments, subtasks, roles and SUS responses.
+
+SQLite (data/app.db) by default. Set DATABASE_URL (in .streamlit/secrets.toml or the environment) to a Postgres
+connection string, e.g. a free Neon or Supabase database, to keep the data when the app runs on a host whose disk
+is wiped on restart (Streamlit Community Cloud). The SQL below is written once, with ? placeholders; the small
+adapter here translates it for Postgres."""
 import hashlib
 import json
+import os
+import re
 import secrets
+import threading
 import sqlite3
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
+
+from core import clock
 
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "app.db"
 
@@ -47,7 +57,8 @@ CREATE TABLE IF NOT EXISTS subtasks (
     planned_due   TEXT NOT NULL,   -- ISO date (mini-deadline from scheduler)
     status        TEXT DEFAULT 'todo',   -- 'todo' / 'done'
     completed_at  TEXT,            -- ISO date; compared with planned_due -> future real risk label
-    role          TEXT
+    role          TEXT,
+    phase         TEXT             -- Prepare / Design / Implementation / Documentation & presentation
 );
 CREATE TABLE IF NOT EXISTS sus_responses (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -63,7 +74,74 @@ CREATE TABLE IF NOT EXISTS sus_responses (
 """
 
 
+def database_url() -> str | None:
+    url = os.environ.get("DATABASE_URL")
+    if not url:
+        try:
+            import streamlit as st
+            url = st.secrets.get("DATABASE_URL")
+        except Exception:                      # no secrets.toml
+            url = None
+    return str(url).strip() or None if url else None
+
+
+def is_postgres() -> bool:
+    return bool(database_url())
+
+
+def storage_is_temporary() -> bool:
+    """SQLite on Streamlit Community Cloud: the disk is reset whenever the app restarts or redeploys."""
+    return not is_postgres() and (os.path.abspath(__file__).startswith("/mount/src")
+                                  or os.environ.get("STREAMLIT_RUNTIME_ENV") == "cloud")
+
+
+_POOL, _POOL_LOCK = None, threading.Lock()
+
+
+def _pool():
+    global _POOL
+    with _POOL_LOCK:
+        if _POOL is None:
+            from psycopg.rows import dict_row
+            from psycopg_pool import ConnectionPool
+            _POOL = ConnectionPool(database_url(), min_size=1, max_size=5, open=True,
+                                   kwargs={"row_factory": dict_row, "connect_timeout": 15})
+    return _POOL
+
+
+class _PgResult:
+    def __init__(self, cursor, lastrowid=None, row=None):
+        self._cursor, self.lastrowid, self._row = cursor, lastrowid, row
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+
+class _PgConnection:
+    """Gives a pooled Postgres connection the small part of the sqlite3 API this module uses:
+    `with connect() as con: con.execute(sql_with_?, params).fetchone() / .fetchall() / .lastrowid`."""
+
+    def __enter__(self):
+        self._ctx = _pool().connection()
+        self._conn = self._ctx.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._ctx.__exit__(*exc)              # commits, or rolls back on an exception
+
+    def execute(self, sql: str, params=()):
+        sql_pg = sql.replace("?", "%s")
+        returning = sql.lstrip().upper().startswith("INSERT") and "RETURNING" not in sql.upper()
+        cur = self._conn.execute(sql_pg + (" RETURNING id" if returning else ""), tuple(params))
+        return _PgResult(cur, cur.fetchone()["id"] if returning else None)
+
+
 def connect():
+    if is_postgres():
+        return _PgConnection()
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(DB_PATH, check_same_thread=False)
     con.row_factory = sqlite3.Row
@@ -71,14 +149,40 @@ def connect():
     return con
 
 
+def _columns(con, table: str) -> set[str]:
+    if is_postgres():
+        return {r["name"] for r in con.execute(
+            "SELECT column_name AS name FROM information_schema.columns WHERE table_name = ?", (table,)).fetchall()}
+    return {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+
+
 def init_db():
     with connect() as con:
-        con.executescript(SCHEMA)
-        cols = {r["name"] for r in con.execute("PRAGMA table_info(users)")}
-        if "password_hash" not in cols:          # migrate databases created before passwords existed
+        if is_postgres():
+            schema = re.sub(r"--[^\n]*", "", SCHEMA)          # comments may contain ';'
+            schema = schema.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY") \
+                           .replace(" REAL", " DOUBLE PRECISION")
+            for statement in schema.split(";"):
+                if statement.strip():
+                    con.execute(statement)
+        else:
+            con.executescript(SCHEMA)
+        if "password_hash" not in _columns(con, "users"):   # migrate databases created before passwords existed
             con.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
-        if "start_date" not in {r["name"] for r in con.execute("PRAGMA table_info(assignments)")}:
+        if "start_date" not in _columns(con, "assignments"):
             con.execute("ALTER TABLE assignments ADD COLUMN start_date TEXT")
+        if "phase" not in _columns(con, "subtasks"):
+            con.execute("ALTER TABLE subtasks ADD COLUMN phase TEXT")
+        users = _columns(con, "users")
+        if "semester_start" not in users:          # Monday of teaching Week 1 (set in My profile)
+            con.execute("ALTER TABLE users ADD COLUMN semester_start TEXT")
+        if "semester_weeks" not in users:
+            con.execute("ALTER TABLE users ADD COLUMN semester_weeks INTEGER DEFAULT 14")
+        cols = _columns(con, "assignments")
+        for name, kind in (("semester_start", "TEXT"), ("semester_weeks", "INTEGER"),
+                           ("deadline_source", "TEXT")):    # stated / teaching_week / default / manual
+            if name not in cols:
+                con.execute(f"ALTER TABLE assignments ADD COLUMN {name} {kind}")
 
 
 # ---------------- users ----------------
@@ -105,7 +209,7 @@ def get_user_by_name(username: str) -> dict | None:
 def create_user(username: str, password: str | None = None) -> dict:
     with connect() as con:
         con.execute("INSERT INTO users (username, created_at, password_hash) VALUES (?, ?, ?)",
-                    (username.strip().lower(), datetime.now().isoformat(timespec="seconds"),
+                    (username.strip().lower(), clock.now().isoformat(timespec="seconds"),
                      _hash_password(password) if password else None))
     return get_user_by_name(username)
 
@@ -117,6 +221,12 @@ def set_password(user_id: int, password: str):
 
 def get_or_create_user(username: str) -> dict:
     return get_user_by_name(username) or create_user(username)
+
+
+def set_semester(user_id: int, start: date | None, weeks: int):
+    with connect() as con:
+        con.execute("UPDATE users SET semester_start=?, semester_weeks=? WHERE id=?",
+                    (start.isoformat() if start else None, int(weeks), user_id))
 
 
 def set_daily_hours(user_id: int, daily_hours: float):
@@ -142,21 +252,27 @@ def _member(name) -> str:
 
 
 def create_assignment(user_id, title, description, module, deadline: date, is_group, source,
-                      subtasks: list[dict], roles: list[dict] | None = None, start_date: date | None = None) -> int:
+                      subtasks: list[dict], roles: list[dict] | None = None, start_date: date | None = None,
+                      deadline_source: str | None = None) -> int:
+    """The creator's semester (start + weeks) is copied onto the assignment, so teammates from another intake
+    see the same teaching weeks for it."""
     with connect() as con:
+        owner = con.execute("SELECT semester_start, semester_weeks FROM users WHERE id=?", (user_id,)).fetchone()
         cur = con.execute(
             "INSERT INTO assignments (user_id, title, description, module, deadline, is_group, source, created_at, "
-            "start_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "start_date, semester_start, semester_weeks, deadline_source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (user_id, title, description, module, deadline.isoformat(), int(is_group), source,
-             datetime.now().isoformat(timespec="seconds"), (start_date or date.today()).isoformat()))
+             clock.now().isoformat(timespec="seconds"), (start_date or clock.today()).isoformat(),
+             owner["semester_start"] if owner else None, owner["semester_weeks"] if owner else None,
+             deadline_source))
         aid = cur.lastrowid
         for i, s in enumerate(subtasks, start=1):
             con.execute(
-                "INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, role) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, role, phase) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (aid, i, s["title"], s.get("description", ""), float(s["est_hours"]),
                  s["planned_due"].isoformat() if isinstance(s["planned_due"], date) else s["planned_due"],
-                 s.get("role")))
+                 s.get("role"), s.get("phase")))
         for r in roles or []:
             con.execute("INSERT INTO roles (assignment_id, name, member) VALUES (?, ?, ?)",
                         (aid, r["name"], _member(r.get("member"))))
@@ -220,7 +336,7 @@ def list_roles(assignment_id: int) -> list[dict]:
 def set_subtask_status(subtask_id: int, done: bool):
     with connect() as con:
         con.execute("UPDATE subtasks SET status=?, completed_at=? WHERE id=?",
-                    ("done" if done else "todo", date.today().isoformat() if done else None, subtask_id))
+                    ("done" if done else "todo", clock.today().isoformat() if done else None, subtask_id))
 
 
 def update_subtask_due(subtask_id: int, new_due: date):
@@ -229,31 +345,63 @@ def update_subtask_due(subtask_id: int, new_due: date):
 
 
 def update_assignment(assignment_id: int, title: str, module: str, deadline: date, subtasks: list[dict],
-                      start_date: date | None = None):
+                      start_date: date | None = None, deadline_source: str | None = None):
     """Save edits from My Tasks. subtasks: dicts with optional 'id' (existing step) plus title, description,
     est_hours, planned_due, status, role. Steps missing from the list are deleted."""
     with connect() as con:
         con.execute("UPDATE assignments SET title=?, module=?, deadline=?, "
-                    "start_date=COALESCE(?, start_date) WHERE id=?",
+                    "start_date=COALESCE(?, start_date), deadline_source=COALESCE(?, deadline_source) WHERE id=?",
                     (title, module, deadline.isoformat(), start_date.isoformat() if start_date else None,
-                     assignment_id))
+                     deadline_source, assignment_id))
         keep = [int(s["id"]) for s in subtasks if s.get("id")]
-        con.execute(f"DELETE FROM subtasks WHERE assignment_id=? AND id NOT IN ({','.join('?' * len(keep)) or 'NULL'})",
-                    (assignment_id, *keep))
+        if keep:
+            con.execute(f"DELETE FROM subtasks WHERE assignment_id=? AND id NOT IN ({','.join('?' * len(keep))})",
+                        (assignment_id, *keep))
+        else:                                   # every old step was removed (NOT IN (NULL) would delete nothing)
+            con.execute("DELETE FROM subtasks WHERE assignment_id=?", (assignment_id,))
         for i, s in enumerate(subtasks, start=1):
             due = s["planned_due"].isoformat() if isinstance(s["planned_due"], date) else s["planned_due"]
             status = s.get("status") or "todo"
             if s.get("id"):
                 con.execute("UPDATE subtasks SET seq=?, title=?, description=?, est_hours=?, planned_due=?, status=?, "
-                            "completed_at=CASE WHEN ?='done' THEN COALESCE(completed_at, ?) ELSE NULL END, role=? "
-                            "WHERE id=? AND assignment_id=?",
+                            "completed_at=CASE WHEN ?='done' THEN COALESCE(completed_at, ?) ELSE NULL END, role=?, "
+                            "phase=? WHERE id=? AND assignment_id=?",
                             (i, s["title"], s.get("description") or "", float(s["est_hours"]), due, status,
-                             status, date.today().isoformat(), s.get("role"), int(s["id"]), assignment_id))
+                             status, clock.today().isoformat(), s.get("role"), s.get("phase"), int(s["id"]),
+                             assignment_id))
             else:
                 con.execute("INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, "
-                            "status, completed_at, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            "status, completed_at, role, phase) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             (assignment_id, i, s["title"], s.get("description") or "", float(s["est_hours"]), due,
-                             status, date.today().isoformat() if status == "done" else None, s.get("role")))
+                             status, clock.today().isoformat() if status == "done" else None, s.get("role"),
+                             s.get("phase")))
+
+
+def replace_subtask(subtask_id: int, parts: list[dict]):
+    """'Break down further': replace one step with smaller ones. Their mini-deadlines are spread between the
+    previous step's deadline and this step's deadline, by hours; later steps move down in the order."""
+    with connect() as con:
+        old = con.execute("SELECT * FROM subtasks WHERE id=?", (subtask_id,)).fetchone()
+        if old is None or not parts:
+            return
+        a = con.execute("SELECT start_date, created_at FROM assignments WHERE id=?", (old["assignment_id"],)).fetchone()
+        prev = con.execute("SELECT MAX(planned_due) AS d FROM subtasks WHERE assignment_id=? AND seq<?",
+                           (old["assignment_id"], old["seq"])).fetchone()["d"]
+        begin = max(date.fromisoformat((prev or a["start_date"] or a["created_at"])[:10]), clock.today())
+        end = max(date.fromisoformat(old["planned_due"]), begin)
+        total = sum(float(p["est_hours"]) for p in parts) or 1
+        con.execute("UPDATE subtasks SET seq = seq + ? WHERE assignment_id=? AND seq>?",
+                    (len(parts) - 1, old["assignment_id"], old["seq"]))
+        con.execute("DELETE FROM subtasks WHERE id=?", (subtask_id,))
+        cum = 0.0
+        for k, p in enumerate(parts):
+            cum += float(p["est_hours"])
+            due = begin + (end - begin) * (cum / total) if k < len(parts) - 1 else end
+            con.execute("INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, "
+                        "role, phase) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (old["assignment_id"], old["seq"] + k, p["title"], p.get("description") or "",
+                         float(p["est_hours"]), (due if isinstance(due, date) else end).isoformat(),
+                         p.get("role", old["role"]), p.get("phase", old["phase"])))
 
 
 def delete_assignment(assignment_id: int):
@@ -269,7 +417,7 @@ def save_sus(user_id: int, answers: list[int], score: float, programme: str, yea
         cur = con.execute(
             f"INSERT INTO sus_responses (user_id, created_at, {cols}, score, programme, year, comment) "
             f"VALUES (?, ?, {', '.join('?' * 10)}, ?, ?, ?, ?)",
-            (user_id, datetime.now().isoformat(timespec="seconds"), *[int(a) for a in answers], float(score),
+            (user_id, clock.now().isoformat(timespec="seconds"), *[int(a) for a in answers], float(score),
              programme, year, comment))
     return cur.lastrowid
 

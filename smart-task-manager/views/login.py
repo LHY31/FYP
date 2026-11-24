@@ -1,3 +1,5 @@
+import re
+
 import streamlit as st
 
 from core import db
@@ -47,7 +49,7 @@ with right.container(border=True):
                                       "Existing user: enter your password if you set one.")
         st.caption("Your username keeps your tasks separate. Set a password so nobody else can open them.")
         if st.form_submit_button("Continue", icon=":material/arrow_forward:", type="primary",
-                                 use_container_width=True):
+                                 width="stretch"):
             name = username.strip()
             if len(name) < 2:
                 st.error("Please enter at least 2 characters.")
@@ -55,14 +57,20 @@ with right.container(border=True):
                 st.error("The password needs at least 4 characters.")
             else:
                 user = db.get_user_by_name(name)
+                if user is None and not re.fullmatch(r"[a-z0-9._-]{2,30}", name.lower()):
+                    st.error("Usernames can use letters, numbers, dots, dashes and underscores (2–30 characters).")
+                    st.stop()
                 if user is None:
                     user = db.create_user(name, password or None)
                 elif user.get("password_hash"):
                     if not db.check_password(user, password):
                         st.error("Wrong password for this username.")
                         st.stop()
-                elif password:                       # old account without a password -> protect it now
-                    db.set_password(user["id"], password)
-                    st.session_state["flash"] = "Password set — you'll need it next time you sign in."
+                elif password:
+                    # An account without a password can't be given one from the sign-in form: otherwise anyone who
+                    # knows the username could set a password and lock the real owner out. The owner sets it in
+                    # My profile, after signing in.
+                    st.session_state["flash"] = ("This account has no password yet, so the password you typed was "
+                                                 "not saved. Set one in My profile → Password.")
                 st.session_state["user_id"] = user["id"]
                 st.rerun()

@@ -2,7 +2,7 @@ import json
 
 import streamlit as st
 
-from core import db
+from core import clock, db, semester
 from core.risk import QUESTIONS, load_model, predict_student_risk
 from core.ui import chip, current_user, html, page_header, risk_color
 
@@ -38,7 +38,7 @@ with st.form("profile"):
                     answers[f] = st.slider(f"{q} ({unit})", float(lo), float(hi), round(float(default) * 2) / 2, step=0.5,
                                            format="%.1f h")
     submitted = st.form_submit_button("Save and predict my risk", icon=":material/psychology:", type="primary",
-                                      use_container_width=True)
+                                      width="stretch")
 
 if submitted:
     result = predict_student_risk(answers)
@@ -72,3 +72,53 @@ if result:
     st.caption("How this works: a Logistic Regression model trained on 3,000 student profiles (test accuracy "
                f"{meta['test_metrics']['Accuracy']:.0%}). It is a planning aid, not a diagnosis. Your risk is combined "
                "with each assignment's workload and time left to rank your tasks.")
+
+# ---------------- semester calendar (teaching weeks) ----------------
+st.write("")
+sem = semester.from_user(user)
+with st.container(border=True):
+    html("<div class='stm-section'><span>Semester calendar</span>"
+         + (f"<span class='stm-muted'>Today: {semester.now_text(clock.today(), sem)}</span>" if sem.known else "")
+         + "</div>")
+    st.caption("Used for teaching weeks (\"Week 9 of 14\") and to turn \"submit in Week 10\" in a brief into a date. "
+               "Without it, deadlines that are not written as a date are only estimated.")
+    with st.form("semester", border=False):
+        s1, s2 = st.columns([2, 1])
+        start = s1.date_input("Semester start date (Monday of Week 1)", value=sem.start, format="DD/MM/YYYY")
+        weeks = s2.number_input("Semester length in weeks", 1, 30, value=sem.weeks, step=1)
+        b1, b2 = st.columns([1, 1])
+        if b1.form_submit_button("Save semester", icon=":material/calendar_month:", type="primary"):
+            if start is None:
+                st.error("Pick the start date of Week 1.")
+            else:
+                monday = semester.monday_of(start)
+                db.set_semester(user["id"], monday, int(weeks))
+                st.session_state["sem_saved"] = (f"Saved: Week 1 starts on Monday {monday:%d %b %Y}"
+                                                 + (f" (moved from {start:%a %d %b}, the week starts on Monday)"
+                                                    if monday != start else "") + ".")
+                st.rerun()
+        if sem.known and b2.form_submit_button("Clear", icon=":material/close:"):
+            db.set_semester(user["id"], None, int(weeks))
+            st.rerun()
+    if note := st.session_state.pop("sem_saved", None):
+        st.success(note, icon=":material/check_circle:")
+
+# ---------------- password (the only place an existing account can get or change one) ----------------
+st.write("")
+has_pw = bool(user.get("password_hash"))
+with st.expander("Password" + (" — set" if has_pw else " — not set: anyone who knows your username can open your "
+                                                       "tasks"), icon=":material/lock:", expanded=not has_pw):
+    with st.form("password", border=False):
+        current = st.text_input("Current password", type="password") if has_pw else ""
+        new_pw = st.text_input("New password", type="password", help="At least 4 characters.")
+        again = st.text_input("Repeat the new password", type="password")
+        if st.form_submit_button("Change password" if has_pw else "Set password", icon=":material/key:"):
+            if has_pw and not db.check_password(user, current):
+                st.error("The current password is wrong.")
+            elif len(new_pw) < 4:
+                st.error("The new password needs at least 4 characters.")
+            elif new_pw != again:
+                st.error("The two new passwords are different.")
+            else:
+                db.set_password(user["id"], new_pw)
+                st.success("Password saved — you'll need it next time you sign in.", icon=":material/check_circle:")

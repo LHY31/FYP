@@ -1,24 +1,25 @@
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from core import db
-from core.ui import (bar, chip, colors, current_user, empty_state, html, load_overview, module_badge, module_code,
+from core import clock, db, semester
+from core.ui import (due_label, estimated_chip, is_estimated, user_semester, esc, bar, chip, colors, current_user, empty_state, html, load_overview, module_badge, module_code,
                      module_color, module_index, onboarding_nudge, page_header, risk_color, risk_pill, show_chart,
                      start_of)
 
 user = current_user()
 c = colors()
-today = date.today()
+today = clock.today()
 daily = float(user.get("daily_hours") or 3)
+sem = user_semester(user)
 
 items = load_overview(user)
 active = [a for a in items if a["risk"]["level"] != "Done"]
 
 # ---------------- header ----------------
-hour = datetime.now().hour
+hour = clock.now().hour
 greeting = "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
 name = user["username"].replace("_", " ").title()
 my_steps = [(a, s) for a in items for s in a["mine"]]
@@ -33,9 +34,12 @@ if items:
                f"({sum(s['est_hours'] for _, s in due_today):g} h)")
     summary += (f" and <b style='color:{risk_color('High')}'>{len(late)} late step{'s' if len(late) != 1 else ''}</b>"
                 " to catch up on." if late else ". Nothing is late — nice work.")
-page_header(f"{greeting}, {name}", summary,
+page_header(f"{greeting}, {esc(name)}", summary,
             action=("New assignment", "views/new_assignment.py", ":material/add:"),
-            kicker=f"{today:%A, %d %B} · Week {today.isocalendar()[1]}")
+            kicker=f"{today:%A, %d %B}" + (f" · {semester.now_text(today, sem)}" if sem.known else ""))
+if not sem.known:      # one line: without a semester start, week-based deadlines can only be estimated
+    st.page_link("views/onboarding.py", icon=":material/calendar_month:",
+                 label="Add your semester start in My profile to see teaching weeks and get accurate deadlines")
 
 if msg := st.session_state.pop("flash", None):
     st.success(msg, icon=":material/check_circle:")
@@ -68,7 +72,9 @@ with m[0].container(border=True):
     if next_deadline is None:
         nd = "All done"
     elif next_deadline > 1:
-        nd = f"Next deadline in {next_deadline} days"
+        nxt = min(active, key=lambda a: a["deadline"])
+        nd = (f"Next: {due_label(nxt, user)}" if sem.known or nxt.get("semester_start")
+              else f"Next deadline in {next_deadline} days")
     else:
         nd = "Next deadline " + ("today" if next_deadline == 0 else "tomorrow" if next_deadline == 1 else "has passed")
     html(f"<div class='stm-muted stm-ellipsis'>{nd}</div>")
@@ -82,7 +88,7 @@ with m[2].container(border=True):
          + (f" · <b style='color:{risk_color('High')}'>{over:g} h over</b>" if over > 0 else " · fits") + "</div>")
 with m[3].container(border=True):
     st.metric("High-risk assignments", len(high))
-    html(f"<div class='stm-muted stm-ellipsis'>{high[0]['title'] if high else 'None right now'}</div>")
+    html(f"<div class='stm-muted stm-ellipsis'>{esc(high[0]['title']) if high else 'None right now'}</div>")
 
 # ---------------- this week strip ----------------
 offset = st.session_state.setdefault("week_offset", 0)
@@ -96,9 +102,13 @@ def toggle(sid, key):
 
 with st.container(border=True):
     h1, h2 = st.columns([3, 1.3], vertical_alignment="center")
-    title = "This week" if offset == 0 else "Next week" if offset == 1 else "Last week" if offset == -1 else "Week"
-    h1.markdown(f"<div class='stm-section' style='margin:0'>{title}</div>"
-                f"<div class='stm-muted'>{ws:%d %b} – {we:%d %b %Y} · tick a step to mark it done</div>",
+    when = "This week" if offset == 0 else "Next week" if offset == 1 else "Last week" if offset == -1 else ""
+    span = f"{ws.day}–{we.day} {we:%b}" if ws.month == we.month else f"{ws.day} {ws:%b} – {we.day} {we:%b}"
+    if sem.known:              # "Week 9 · 16–22 Nov"
+        title, sub = f"{semester.week_text(ws, sem)} · {span}", f"{when + ' · ' if when else ''}tick a step to mark it done"
+    else:
+        title, sub = when or "Week", f"{ws:%d %b} – {we:%d %b %Y} · tick a step to mark it done"
+    h1.markdown(f"<div class='stm-section' style='margin:0'>{title}</div><div class='stm-muted'>{sub}</div>",
                 unsafe_allow_html=True)
     # a horizontal container keeps ‹ Today › on one row, also at phone width
     with h2.container(horizontal=True, horizontal_alignment="right", gap="small"):
@@ -132,9 +142,9 @@ with st.container(border=True):
             for a, s in steps:
                 done = s["status"] == "done"
                 with st.container(key=f"mod{module_index(a['module'])}-{s['id']}"):
-                    html(f"<div title='{a['title']}' style='font-size:0.66rem;font-weight:700;"
+                    html(f"<div title='{esc(a['title'])}' style='font-size:0.66rem;font-weight:700;"
                          f"color:{module_color(a['module'])}'>"
-                         f"{module_code(a['module']) or a['title'][:10]} · {s['est_hours']:g} h</div>")
+                         f"{esc(module_code(a['module']) or a['title'][:10])} · {s['est_hours']:g} h</div>")
                     key = f"wk_{s['id']}"
                     st.checkbox(f"~~{s['title']}~~" if done else s["title"], value=done, key=key,
                                 on_change=toggle, args=(s["id"], key))
@@ -145,14 +155,14 @@ with left.container(border=True):
     section_right = chip(f"{len(late)} late", risk_color("High")) if late else ""
     html(f"<div class='stm-section'><span>Needs attention</span>{section_right}</div>")
     if not late:
-        html(f"<div class='stm-muted' style='padding:10px 0'>Nothing is late — you're on track.</div>")
+        html("<div class='stm-muted' style='padding:10px 0'>Nothing is late — you're on track.</div>")
     rows = ""
     for a, s in late[:6]:
         days = (today - date.fromisoformat(s["planned_due"])).days
         rows += (f"<div class='stm-row'><div style='display:flex;gap:10px;align-items:flex-start'>"
                  f"<div style='min-width:52px'>{module_badge(a['module'])}</div>"
-                 f"<div><div style='font-weight:600;font-size:0.88rem'>{s['title']}</div>"
-                 f"<div class='stm-muted' style='font-size:0.75rem'>{a['title']} · {s['est_hours']:g} h</div></div></div>"
+                 f"<div><div style='font-weight:600;font-size:0.88rem'>{esc(s['title'])}</div>"
+                 f"<div class='stm-muted' style='font-size:0.75rem'>{esc(a['title'])} · {s['est_hours']:g} h</div></div></div>"
                  f"<div style='color:{risk_color('High')};font-size:0.75rem;font-weight:600;white-space:nowrap'>"
                  f"{days} day{'s' if days != 1 else ''} late</div></div>")
     if rows:
@@ -170,11 +180,11 @@ with right.container(border=True):
                  f"<div style='display:flex;justify-content:space-between;align-items:center;gap:8px'>"
                  f"<div style='display:flex;gap:8px;align-items:center;min-width:0'>{module_badge(a['module'])}"
                  f"<span style='font-weight:600;font-size:0.88rem;overflow:hidden;text-overflow:ellipsis;"
-                 f"white-space:nowrap'>{a['title']}</span></div>{risk_pill(r['level'])}</div>"
+                 f"white-space:nowrap'>{esc(a['title'])}</span></div>{risk_pill(r['level'])}</div>"
                  f"<div style='display:flex;gap:12px;align-items:center;margin-top:7px'>"
                  f"<div style='flex:1'>{bar(r['progress'])}</div>"
-                 f"<div class='stm-muted' style='font-size:0.75rem;white-space:nowrap'>{r['progress']:.0%} · due "
-                 f"{date.fromisoformat(a['deadline']):%d %b}</div></div></div>")
+                 f"<div class='stm-muted' style='font-size:0.75rem;white-space:nowrap'>{r['progress']:.0%} · "
+                 f"{due_label(a, user)}{' ' + estimated_chip() if is_estimated(a) else ''}</div></div></div>")
     html(rows or "<div class='stm-muted'>No upcoming deadlines.</div>")
 
 # ---------------- charts (kept from the earlier dashboard) ----------------

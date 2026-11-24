@@ -4,14 +4,16 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
+from core import clock
+
 from core.templates import match_template
-from core.ui import chip, current_user, empty_state, html, load_overview, module_badge, page_header, risk_color, start_of
+from core.ui import esc, due_label, chip, current_user, empty_state, load_overview, module_badge, page_header, risk_color, start_of
 
 user = current_user()
 page_header("History", "Your previous assignments — what you finished, whether it was on time, and how long it "
                        "took. Reuse an old plan to start a similar assignment in one click.")
 
-today = date.today()
+today = clock.today()
 
 
 def summarise(a: dict) -> dict:
@@ -87,7 +89,7 @@ def reuse_plan(a: dict):
                                                        for r in roles],
         "roles": [r["name"] for r in roles],
         "subtasks": [{"title": s["title"], "description": s.get("description") or "", "est_hours": s["est_hours"],
-                      **({"role": s.get("role")} if roles else {})} for s in a["subtasks"]],
+                      "phase": s.get("phase"), **({"role": s.get("role")} if roles else {})} for s in a["subtasks"]],
         "source": "reused", "error": None, "reused_from": a["title"],
         "template": match_template(f"{a['title']} {a.get('description') or ''}")}
     st.switch_page("views/new_assignment.py")
@@ -96,14 +98,14 @@ def reuse_plan(a: dict):
 for a in shown:
     info = a["info"]
     c = STATUS_COLOR[info["status"]]
-    header = (f"{a['title']}  ·  {info['status'].lower()}  ·  due {info['deadline']:%d %b %Y}"
+    header = (f"{a['title']}  ·  {info['status'].lower()}  ·  due {due_label(a, user, year=True)}"
               + (f"  ·  {a['module']}" if a["module"] else ""))
     with st.expander(header, icon=STATUS_ICON[info["status"]]):
         tags = [chip(info["status"], c)]
         if a["module"]:
             tags.append(module_badge(a["module"]))
         if a["is_group"]:
-            tags.append("Group" + ("" if a["is_owner"] else f" · shared by {a['owner']}"))
+            tags.append("Group" + ("" if a["is_owner"] else f" · shared by {esc(a['owner'])}"))
         st.markdown(" &nbsp;·&nbsp; ".join(tags), unsafe_allow_html=True)
 
         k1, k2, k3, k4 = (col.container(border=True) for col in st.columns(4))
@@ -133,7 +135,7 @@ for a in shown:
                 who = member_of.get(s.get("role"))
                 row["Role"] = (s.get("role") or "") + (f" ({who})" if who else "")
             rows.append(row)
-        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
         if a.get("description"):
             with st.popover("Description", icon=":material/notes:"):
                 st.write(a["description"])

@@ -5,7 +5,7 @@ import streamlit as st
 
 from core import db
 from core.sus import SCALE, STATEMENTS, grade, sus_score
-from core.ui import colors, current_user, html, page_header, show_chart
+from core.ui import esc, colors, current_user, page_header, show_chart
 
 user = current_user()
 page_header("Feedback", "Tell us how easy the Smart Task Manager was to use — 10 quick statements, "
@@ -46,7 +46,7 @@ with st.form("sus"):
                                           "Postgraduate", "Other"])
     comment = st.text_area("Any other comments or suggestions?", height=90, key="sus_comment")
     submitted = st.form_submit_button("Submit feedback", icon=":material/send:", type="primary",
-                                      use_container_width=True)
+                                      width="stretch")
 
 if submitted:
     missing = [str(i) for i, a in enumerate(answers, start=1) if a is None]
@@ -63,10 +63,19 @@ if submitted:
 # ---------------- results (researcher only) ----------------
 if user["username"] not in admin_users():
     st.stop()
+if not user.get("password_hash"):
+    # the admin name is known (default 'hongyu'), so the results are only shown to a password-protected account
+    st.info("You are an admin user, but your account has no password. Set one in **My profile → Password** to "
+            "see the SUS results.", icon=":material/lock:")
+    st.stop()
 
 st.divider()
 st.subheader(":material/analytics: SUS results")
-st.caption("Only visible to the admin users listed in ADMIN_USERS (secrets.toml).")
+st.caption("Only visible to the admin users listed in ADMIN_USERS (secrets.toml), with a password.")
+if db.storage_is_temporary():
+    st.warning("The data is stored in a SQLite file on a temporary disk, which is wiped when the app restarts or "
+               "redeploys. Download the CSV below after each session, or set DATABASE_URL to a Postgres database "
+               "(see README).", icon=":material/warning:")
 rows = db.list_sus()
 if not rows:
     st.info("No responses yet.")
@@ -103,7 +112,7 @@ with right:
         "Tone": ["positive" if i % 2 == 1 else "negative" for i in range(1, 11)],
         "Average (1-5)": [round(df[f"q{i}"].mean(), 2) for i in range(1, 11)],
     })
-    st.dataframe(items, hide_index=True, use_container_width=True, height=390,
+    st.dataframe(items, hide_index=True, width="stretch", height=390,
                  column_config={"Average (1-5)": st.column_config.ProgressColumn(
                      "Average (1-5)", min_value=1, max_value=5, format="%.2f")})
     st.caption("Odd statements are positive (higher is better); even statements are negative (lower is better).")
@@ -111,11 +120,11 @@ with right:
 if df["comment"].fillna("").str.strip().any():
     with st.expander("Comments", icon=":material/chat:"):
         for _, r in df[df["comment"].fillna("").str.strip() != ""].iterrows():
-            st.markdown(f"- {r['comment']}  \n  <small>{r['username']} · {r['programme'] or '-'} · "
-                        f"{r['year'] or '-'} · SUS {r['score']:g}</small>", unsafe_allow_html=True)
+            st.markdown(f"- {esc(r['comment'])}  \n  <small>{esc(r['username'])} · {esc(r['programme'] or '-')} · "
+                        f"{esc(r['year'] or '-')} · SUS {r['score']:g}</small>", unsafe_allow_html=True)
 
 export = df[["id", "username", "created_at"] + [f"q{i}" for i in range(1, 11)]
             + ["score", "programme", "year", "comment"]]
 st.download_button("Download CSV (all responses)", export.to_csv(index=False).encode("utf-8"),
                    file_name="sus_responses.csv", mime="text/csv", icon=":material/download:",
-                   use_container_width=True)
+                   width="stretch")

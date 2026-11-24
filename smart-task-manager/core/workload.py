@@ -9,13 +9,15 @@ from datetime import date, timedelta
 
 import pandas as pd
 
+from core import clock
+
 
 def week_start(d: date) -> date:
     return d - timedelta(days=d.weekday())
 
 
 def weekly_load(assignments: list[dict], subtasks_by_a: dict, today: date | None = None) -> pd.DataFrame:
-    today = today or date.today()
+    today = today or clock.today()
     rows = []
     for a in assignments:
         for s in subtasks_by_a[a["id"]]:
@@ -42,7 +44,7 @@ def find_peaks(load: pd.DataFrame, capacity_week: float) -> pd.DataFrame:
 
 def suggestions(load: pd.DataFrame, capacity_week: float, today: date | None = None) -> list[dict]:
     """Return a list of suggested moves: {subtask_id, subtask, assignment, from_week, to_date, hours, reason}"""
-    today = today or date.today()
+    today = today or clock.today()
     if load.empty:
         return []
     hours = load.groupby("week")["hours"].sum().to_dict()

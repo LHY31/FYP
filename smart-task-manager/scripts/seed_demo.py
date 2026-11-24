@@ -2,17 +2,17 @@
 Run from the project folder:  python scripts/seed_demo.py
 """
 import sys
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from core import db                                   # noqa: E402
+from core import clock, db                                   # noqa: E402
 from core.risk import predict_student_risk, load_model  # noqa: E402
 from core.scheduler import schedule                   # noqa: E402
 from core.templates import assign_roles, build_from_template  # noqa: E402
 
 db.init_db()
-T = date.today()
+T = clock.today()
 u = db.get_or_create_user("demo")
 teammate = db.get_or_create_user("alex")              # second account to show shared group work
 with db.connect() as con:
@@ -24,6 +24,8 @@ answers.update(mental_state="Distracted", procrastination_index=8, consistency_s
                focus_score=5, burnout_risk=6, stress_level=7)
 r = predict_student_risk(answers)
 db.save_profile(u["id"], answers, r["risk_level"], r["probabilities"], daily_hours=3.0)
+# semester calendar: today is in teaching Week 10 of 14 (assignments copy this, so alex sees the same weeks)
+db.set_semester(u["id"], T - timedelta(days=T.weekday()) - timedelta(weeks=9), 14)
 
 # (title, module, template, hours, started N days ago, deadline in N days, steps done, group roles)
 demo = [

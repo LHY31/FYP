@@ -3,12 +3,13 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
-from core import db
-from core.llm import analyse_guideline, decompose, extract_pdf_text, llm_available
+from core import clock, db, semester
+from core.llm import (GUIDELINE_TYPES, analyse_guideline, break_down_step, decompose, extract_guideline_text,
+                      llm_available)
 from core.scheduler import schedule
-from core.templates import (TEMPLATES, assign_roles, build_from_template, find_marking_components, match_template,
-                            plan_from_guideline, suggest_roles)
-from core.ui import bar, chip, colors, current_user, html, icon, module_badge, neutral_chip, page_header
+from core.templates import (TEMPLATES, assign_roles, build_from_template, find_marking_components, find_member_sections,
+                            match_template, order_by_phase, plan_from_guideline, split_long_steps, suggest_roles)
+from core.ui import esc, risk_color, user_semester, bar, chip, colors, current_user, html, icon, module_badge, page_header
 
 user = current_user()
 c = colors()
@@ -46,27 +47,70 @@ stepper(step)
 if saved:
     with st.container(border=True):
         html(f"<div style='text-align:center;padding:22px 8px 4px'>{icon('task_alt', c['primary'], '2.4rem')}"
-             f"<div style='font-weight:700;font-size:1.1rem;margin-top:6px'>Saved “{saved['title']}”</div>"
+             f"<div style='font-weight:700;font-size:1.1rem;margin-top:6px'>Saved “{esc(saved['title'])}”</div>"
              f"<div class='stm-muted' style='margin-top:4px'>{saved['detail']}</div></div>")
         _, m1, m2, _ = st.columns([1, 1.2, 1.2, 1])
-        if m1.button("Open My tasks", icon=":material/checklist:", type="primary", use_container_width=True):
+        if m1.button("Open My tasks", icon=":material/checklist:", type="primary", width="stretch"):
             st.session_state.pop("saved_info", None)
             st.switch_page("views/my_tasks.py")
-        if m2.button("Add another", icon=":material/add:", use_container_width=True):
+        if m2.button("Add another", icon=":material/add:", width="stretch"):
             st.session_state.pop("saved_info", None)
             st.rerun()
         st.write("")
     st.stop()
 
 DEADLINE_PRESETS = {"1 week": 7, "2 weeks": 14, "3 weeks": 21, "1 month": 30}
-st.session_state.setdefault("na_deadline", date.today() + timedelta(days=14))
+st.session_state.setdefault("na_deadline", clock.today() + timedelta(days=14))
 
 
 def apply_preset():
     choice = st.session_state.get("na_preset")
     if choice:
-        st.session_state["na_deadline"] = max(st.session_state["na_start"], date.today()) + \
+        st.session_state["na_deadline"] = max(st.session_state["na_start"], clock.today()) + \
             timedelta(days=DEADLINE_PRESETS[choice])
+        deadline_edited()
+
+
+sem = user_semester(user)
+AMBER = risk_color("Medium")
+
+
+def deadline_edited():
+    """The student changed the deadline themselves: it is no longer an estimate."""
+    if "na_dl" in st.session_state:
+        st.session_state["na_dl"]["edited"] = True
+
+
+def deadline_status(dl: dict | None) -> tuple[str, str, bool] | None:
+    """(chip text, colour, needs confirming) for where the deadline came from."""
+    if not dl:
+        return None
+    if dl.get("edited"):
+        return "Set by you", c["muted"], False
+    if dl.get("passed"):
+        return (f"The brief's date ({date.fromisoformat(dl['passed']):%d %b %Y}) has passed — please set it",
+                AMBER, not dl.get("confirmed"))
+    if dl["source"] == "stated":
+        return "From the brief", c["primary"], False
+    if dl["source"] == "teaching_week":
+        return f"From Week {dl['week']}", c["primary"], False
+    if dl.get("confirmed"):
+        return "Estimated · confirmed by you", c["muted"], False
+    if dl.get("unresolved"):
+        return (f"Week {dl['week']} in the brief — add your semester start in My profile to use it; "
+                "estimated for now, please confirm", AMBER, True)
+    if sem.known:
+        return f"Estimated — end of Week {sem.weeks}, please confirm", AMBER, True
+    return "Estimated — no date in the brief, please confirm", AMBER, True
+
+
+def saved_source(dl: dict | None) -> str:
+    """deadline_source stored on the assignment (only 'default' is shown as 'estimated' later)."""
+    if not dl or dl.get("edited"):
+        return "manual"
+    if dl.get("passed") or dl["source"] == "default":
+        return "confirmed" if dl.get("confirmed") else "default"
+    return dl["source"]
 
 
 # Step 1 inputs. During step 2 they stay rendered (so nothing typed is lost) but are hidden with CSS;
@@ -74,23 +118,26 @@ def apply_preset():
 if draft:
     html("<style>.st-key-nadetails {display: none;}</style>")
 with st.container(key="nadetails"):
-    # ---------------- 0. guideline PDF -> fill in the form ----------------
+    # ---------------- 0. guideline (PDF or Word) -> fill in the form ----------------
     with st.container(border=True):
         html(f"<div class='stm-section'><span>{icon('description', colors()['primary'])} Guideline</span></div>")
-        guideline = st.file_uploader("Assignment guideline (PDF, optional)", type=["pdf"], key="na_pdf_upload",
+        guideline = st.file_uploader("Assignment guideline (PDF or Word, optional)", type=GUIDELINE_TYPES,
+                                     key="na_pdf_upload",
                                      help="The system reads it, fills in the form below and plans the steps from "
                                           "its real requirements.")
         if guideline is None:
             st.session_state.pop("na_pdf", None)
+            st.session_state.pop("na_dl", None)
         elif st.session_state.get("na_pdf", {}).get("id") != guideline.file_id:
             try:
-                pdf_text = extract_pdf_text(guideline)
+                pdf_text = extract_guideline_text(guideline)
             except ValueError as e:
                 st.error(f"{e}. Please type the details in the form instead.")
                 pdf_text = None
             if pdf_text:
-                with st.spinner("Reading the guideline…"):
-                    facts, how = analyse_guideline(pdf_text, guideline.name)
+                with st.spinner("AI is reading your guideline — this usually takes under a minute"
+                                if llm_available() else "Reading the guideline…"):
+                    facts, how = analyse_guideline(pdf_text, guideline.name, sem)
                 st.session_state["na_pdf"] = {"id": guideline.file_id, "name": guideline.name, "text": pdf_text,
                                               "facts": facts, "how": how}
                 # pre-fill the form (the widgets below pick these values up)
@@ -103,35 +150,55 @@ with st.container(key="nadetails"):
                 if facts["total_hours"]:
                     st.session_state["na_hours"] = int(min(max(round(facts["total_hours"] / 5) * 5, 0), 300))
                 st.session_state["na_group"] = bool(facts["is_group"])
-                try:
-                    d = date.fromisoformat(facts["deadline"])
-                    if d > max(st.session_state.get("na_start", date.today()), date.today()):
-                        st.session_state["na_deadline"] = d
-                except ValueError:
-                    pass
+                d = date.fromisoformat(facts["deadline"])
+                dl = {"source": facts["deadline_source"], "week": facts.get("deadline_week"),
+                      "unresolved": facts.get("deadline_week_unresolved", False), "confirmed": False, "edited": False}
+                if d > max(st.session_state.get("na_start", clock.today()), clock.today()):
+                    st.session_state["na_deadline"] = d
+                else:                                   # the date in the brief is already over
+                    dl["passed"] = d.isoformat()
+                st.session_state["na_dl"] = dl
 
         pdf = st.session_state.get("na_pdf")
         if pdf:
             f = pdf["facts"]
             found = [x for x in [f"title **{f['title']}**" if f["title"] else "",
                                  f"module **{f['module']}**" if f["module"] else "",
-                                 f"deadline **{date.fromisoformat(f['deadline']):%d %b %Y}**" if f["deadline"] else "",
+                                 (f"deadline **{semester.deadline_text(date.fromisoformat(f['deadline']), sem, True)}**"
+                                  if f["deadline_source"] != "default" else
+                                  f"deadline **Week {f['deadline_week']}** (no semester start yet, estimated below)"
+                                  if f.get("deadline_week_unresolved") else "no deadline (estimated below)"),
                                  ("**group** work" + (f" ({f['group_size']} per group)" if f["group_size"] else ""))
                                  if f["is_group"] else "**individual** work",
                                  f"about **{f['total_hours']:g} h**" if f["total_hours"] else ""] if x]
-            st.success(f"Read **{pdf['name']}** ({'AI' if pdf['how'] == 'llm' else 'pattern matching'}): "
+            how = f"AI · {f['model']}" if pdf["how"] == "llm" and f.get("model") else \
+                "AI" if pdf["how"] == "llm" else "pattern matching"
+            st.success(f"Read **{pdf['name']}** ({how}): "
                        + ", ".join(found) + ". Check the form below and change anything that is wrong.", icon=":material/description:")
-            if not f["deadline"]:
-                st.caption(":material/warning: No deadline found in the guideline — please set it below.")
+            if f.get("llm_error"):
+                st.caption(f":material/info: AI was unavailable ({f['llm_error']}), so the guideline was read by "
+                           "pattern matching.")
 
     # ---------------- 1. the basics ----------------
     with st.container(border=True):
         html(f"<div class='stm-section'><span>{icon('edit_note', colors()['primary'])} Basics</span></div>")
         title = st.text_input("Assignment title *", placeholder="e.g. Mobile app group project", key="na_title")
         c1, c2, c3 = st.columns([1, 1, 2])
-        start_date = c1.date_input("Assignment date (start)", value=date.today(), key="na_start",
+        start_date = c1.date_input("Assignment date (start)", value=clock.today(), key="na_start",
                                    help="The day you get the assignment / start working on it.")
-        deadline = c2.date_input("Deadline *", min_value=date.today(), key="na_deadline")
+        deadline = c2.date_input("Deadline *", min_value=clock.today(), key="na_deadline", on_change=deadline_edited)
+        status = deadline_status(st.session_state.get("na_dl"))
+        week_txt = semester.week_text(deadline, sem)
+        if status or week_txt:
+            c2.markdown((chip(esc(status[0]), status[1]) + " " if status else "")
+                        + (f"<span class='stm-muted' style='font-size:0.78rem'>{week_txt}</span>" if week_txt else ""),
+                        unsafe_allow_html=True)
+        if status and status[2]:
+            html(f"<style>.st-key-na_deadline [data-testid='stDateInputField'] {{outline:2px solid {AMBER};"
+                 f"outline-offset:1px;border-radius:8px;}}</style>")
+            if c2.button("Confirm this deadline", icon=":material/check:", key="na_dl_ok", type="tertiary"):
+                st.session_state["na_dl"]["confirmed"] = True
+                st.rerun()
         c3.pills("Quick deadline", list(DEADLINE_PRESETS), key="na_preset", on_change=apply_preset,
                  help="Sets the deadline counted from the assignment date.")
         description = st.text_area("Description (optional — filled in from the guideline, helps the plan fit better)",
@@ -167,7 +234,7 @@ with st.container(key="nadetails"):
                                   "member": people + [""] * (len(suggested) - len(people))}),
                     column_config={"role": st.column_config.TextColumn("Role", required=True),
                                    "member": st.column_config.TextColumn("Who (username)")},
-                    num_rows="dynamic", hide_index=True, use_container_width=True,
+                    num_rows="dynamic", hide_index=True, width="stretch",
                     key=f"na_team_{'_'.join(people)}_{detected}_{n}_{len(pdf_roles)}")
                 for r in team.to_dict("records"):
                     name = str(r.get("role") or "").strip()
@@ -187,9 +254,9 @@ with st.container(key="nadetails"):
         tmpl = st.selectbox("Template (only used for 'Use a template')", [AUTO] + list(TEMPLATES.keys()))
 
     b1, b2 = st.columns(2)
-    quick = b1.button("Create & save", icon=":material/bolt:", type="primary", use_container_width=True,
+    quick = b1.button("Create & save", icon=":material/bolt:", type="primary", width="stretch",
                       help="Builds the plan and saves it straight away. You can still edit it later in My tasks.")
-    preview_btn = b2.button("Preview plan first", icon=":material/visibility:", use_container_width=True,
+    preview_btn = b2.button("Preview plan first", icon=":material/visibility:", width="stretch",
                             help="Check and edit the steps before saving.")
 
 
@@ -206,29 +273,35 @@ def build_draft():
         st.error("The assignment date must be before the deadline.")
         return None
     roles = [r["name"] for r in role_rows]
-    with st.spinner("Breaking your assignment into steps…"):
+    model = None
+    ai = method.startswith("AI") and llm_available()
+    with st.spinner(("AI is reading your guideline — this usually takes under a minute" if pdf_text else
+                     "AI is planning your assignment — this usually takes under a minute") if ai
+                    else "Breaking your assignment into steps…"):
         if method.startswith("AI"):
-            subs, source, err = decompose(title, description or title, deadline.isoformat(), roles or None,
+            subs, source, err, model = decompose(title, description or title, deadline.isoformat(), roles or None,
                                           hours or None, pdf_text)
             used = detected
         elif tmpl == AUTO:                  # a marking scheme in the PDF beats the generic template
             used = detected
-            subs, n_components = plan_from_guideline(pdf_text, used, hours or None)
-            subs = assign_roles(subs, roles)
-            source, err = ("rubric" if n_components else "template"), None
+            subs, source, _ = plan_from_guideline(pdf_text, used, hours or None, roles)
+            subs, err = assign_roles(subs, roles), None
         else:
             used = tmpl
-            subs = assign_roles(build_from_template(used, hours or None), roles)
+            subs = assign_roles(order_by_phase(split_long_steps(build_from_template(used, hours or None))), roles)
             source, err = "template", None
     saved_desc = description.strip()
     if pdf_text:
-        saved_desc = (saved_desc + "\n\n" if saved_desc else "") + f"[Guideline PDF: {pdf['name']}]"
+        saved_desc = (saved_desc + "\n\n" if saved_desc else "") + f"[Guideline: {pdf['name']}]"
     return {"title": title.strip(), "module": module.strip(), "deadline": deadline,
-            "start": max(start_date, date.today()), "start_date": start_date, "role_rows": role_rows,
+            "start": max(start_date, clock.today()), "start_date": start_date, "role_rows": role_rows,
             "description": saved_desc, "is_group": is_group, "roles": roles,
-            "subtasks": subs, "source": source, "error": err, "template": used,
-            "components": len(subs) - 2 if source == "rubric" else 0, "pdf_name": pdf["name"] if pdf else None,
+            "subtasks": subs, "source": source, "error": err, "model": model, "template": used,
+            "components": (len(find_member_sections(pdf_text)) if source == "members" else
+                           len(find_marking_components(pdf_text)) if source == "rubric" and pdf_text else 0),
+            "pdf_name": pdf["name"] if pdf else None,
             "pdf_facts": pdf["facts"] if pdf else None, "pdf_how": pdf["how"] if pdf else None,
+            "dl": dict(st.session_state["na_dl"]) if pdf and st.session_state.get("na_dl") else None,
             "marking": find_marking_components(pdf_text) if pdf_text else []}
 
 
@@ -236,7 +309,8 @@ def saved_detail(d: dict, n_steps: int) -> str:
     shared = [r["member"] for r in d["role_rows"] if r["member"] and r["member"] != user["username"]]
     return (f"{n_steps} steps with mini-deadlines up to {d['deadline']:%d %b}"
             + (f", shared with {', '.join(shared)}" if shared else "")
-            + (f" — built from the {d['components']} marking components in your PDF" if d["source"] == "rubric" else "")
+            + (f" — built from the {d['components']} marking components in your guideline" if d["source"] == "rubric" else "")
+            + (f" — built from the {d['components']} member sections in your guideline" if d["source"] == "members" else "")
             + ".")
 
 
@@ -250,12 +324,15 @@ if quick:
     if d:
         planned = schedule(d["subtasks"], d["deadline"], start=d["start"])
         db.create_assignment(user["id"], d["title"], d["description"], d["module"], d["deadline"], d["is_group"],
-                             d["source"], planned, d["role_rows"], start_date=d["start_date"])
+                             d["source"], planned, d["role_rows"], start_date=d["start_date"],
+                             deadline_source=saved_source(d.get("dl")))
         st.session_state.pop("draft", None)
         reset_inputs()
         st.session_state["saved_info"] = {"title": d["title"], "detail": saved_detail(d, len(planned))
-                                          + (" AI was unavailable, so a rule-based plan was used."
-                                             if d["error"] and method.startswith("AI") else "")}
+                                          + (f" AI was unavailable ({d['error']}), so a rule-based plan was used."
+                                             if d["error"] and method.startswith("AI") else "")
+                                          + (" The deadline was estimated — check it in My tasks."
+                                             if saved_source(d.get("dl")) == "default" else "")}
         st.rerun()
 if preview_btn:
     d = build_draft()
@@ -266,13 +343,24 @@ if preview_btn:
 draft = st.session_state.get("draft")
 if draft:
     SOURCE_PILL = {"llm": ("Planned by AI", "auto_awesome"), "rubric": ("From the marking scheme", "fact_check"),
+                   "members": ("From the member tasks in the brief", "groups"),
                    "template": ("From a template", "view_list"), "reused": ("Copied from a previous plan", "replay")}
-    left, right = st.columns([1, 2.35], gap="medium")
+    # big plans (group work / many steps) get the full page width so long step names fit; the guideline facts
+    # and team workload move into a row above the plan
+    wide = bool(draft["roles"]) or len(draft["subtasks"]) > 15
+    if wide:
+        left, team_slot = st.columns(2, gap="medium")
+        right = st.container()
+    else:
+        left, right = st.columns([1, 2.35], gap="medium")
+        team_slot = left
 
     # ---------- right: the plan ----------
     with right.container(border=True):
         label, ic = SOURCE_PILL.get(draft["source"], SOURCE_PILL["template"])
-        html(f"<div class='stm-section'><span>Your plan — {draft['title']}</span>"
+        if draft["source"] == "llm" and draft.get("model"):
+            label += f" · {draft['model']}"
+        html(f"<div class='stm-section'><span>Your plan — {esc(draft['title'])}</span>"
              f"{chip(icon(ic, size='0.9em') + ' ' + label, c['primary'])}</div>")
         if draft["source"] == "reused":
             st.caption(f"Copied from **{draft['reused_from']}** — set the new title and dates, and change any step "
@@ -280,45 +368,89 @@ if draft:
             r1, r2, r3 = st.columns([2, 1, 1])
             draft["title"] = r1.text_input("New title", draft["title"], key="reuse_title").strip() or draft["title"]
             new_start = r2.date_input("Assignment date", draft["start_date"], key="reuse_start")
-            new_deadline = r3.date_input("Deadline", draft["deadline"], min_value=date.today(), key="reuse_deadline")
+            new_deadline = r3.date_input("Deadline", draft["deadline"], min_value=clock.today(), key="reuse_deadline")
             if new_start >= new_deadline:
                 st.error("The assignment date must be before the deadline.")
             else:
-                draft.update(start_date=new_start, start=max(new_start, date.today()), deadline=new_deadline)
+                draft.update(start_date=new_start, start=max(new_start, clock.today()), deadline=new_deadline)
         elif draft["source"] == "rubric":
             st.caption(f"One step per marking component found in **{draft['pdf_name']}**, hours shared by marks."
                        + (f" AI was unavailable ({draft['error']}), so the marking scheme was used."
                           if draft["error"] else ""))
+        elif draft["source"] == "members":
+            st.caption(f"Built from the **{draft['components']} member sections** and the \"each member must\" tasks "
+                       f"in **{draft['pdf_name']}**: one role per member, steps grouped by phase, none longer than 6 h."
+                       + (f" AI was unavailable ({draft['error']})." if draft["error"] else ""))
         elif draft["source"] == "template":
             st.caption(f"Built from the **{draft['template']}** template."
                        + (f" AI was unavailable ({draft['error']})." if draft["error"] else ""))
         else:
             st.caption("Check the steps and change anything that doesn't fit.")
 
+        if note := draft.pop("bd_note", None):
+            st.success(note, icon=":material/call_split:")
         metric_slot = st.container()
-        cols = ["title", "description", "est_hours"] + (["role"] if draft["roles"] else [])
-        df = pd.DataFrame(draft["subtasks"])[cols]
+        ver = draft.get("ver", 0)
+        cols = ["title", "est_hours"] + (["role"] if draft["roles"] else []) + ["description"]
         config = {
-            "title": st.column_config.TextColumn("Step", required=True, width="large"),
-            "description": st.column_config.TextColumn("What 'done' looks like", width="medium"),
+            "title": st.column_config.TextColumn("Step", required=True,
+                                                 width=380 if wide else 250 if draft["roles"] else 300),
+            "description": st.column_config.TextColumn("What 'done' looks like",
+                                                       width=260 if wide else 120 if draft["roles"] else 170),
             "est_hours": st.column_config.NumberColumn("Hours", min_value=0.5, max_value=80, step=0.5, required=True,
-                                                       width="small"),
+                                                       width=70),
         }
         if draft["roles"]:
             config["role"] = st.column_config.SelectboxColumn("Who", options=draft["roles"], required=True,
-                                                              width="medium")
-        edited = st.data_editor(df, column_config=config, num_rows="dynamic", use_container_width=True,
-                                hide_index=True, key="editor")
-        edited = edited.dropna(subset=["title", "est_hours"])
-        edited = edited[edited["title"].astype(str).str.strip() != ""]
-        st.caption("Click a cell to change it · add a step in the empty last row · select a row and press Delete "
-                   "to remove it.")
+                                                              width=150 if wide else 95)
+        # one table per phase, with the phase as a group header
+        base = order_by_phase([dict(s) for s in draft["subtasks"]])
+        phases = list(dict.fromkeys(s["phase"] for s in base))
+        parts = []
+        for i, ph in enumerate(phases):
+            header = st.empty()
+            rows = [s for s in base if s["phase"] == ph]
+            ed = st.data_editor(pd.DataFrame(rows).reindex(columns=cols), column_config=config, num_rows="dynamic",
+                                width="stretch", hide_index=True, key=f"editor_{ver}_{i}",
+                                height=38 + 35 * (len(rows) + 1))          # every row visible, no inner scrolling
+            ed = ed.dropna(subset=["title", "est_hours"])
+            ed = ed[ed["title"].astype(str).str.strip() != ""].assign(phase=ph)
+            header.markdown(f"<div class='stm-phase'><span>{esc(ph)}</span><span class='stm-muted'>{len(ed)} steps · "
+                            f"{float(ed['est_hours'].sum()):g} h</span></div>", unsafe_allow_html=True)
+            parts.append(ed)
+        edited = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=cols + ["phase"])
+        st.caption("Click a cell to change it · add a step in the empty last row of a phase · select a row and press "
+                   "Delete to remove it.")
+
+        def _clean(r: dict) -> dict:
+            return {k: (None if not isinstance(v, (list, dict)) and pd.isna(v) else v) for k, v in r.items()}
+
+        recs = [_clean(r) for r in edited.to_dict("records")]
+        for r in recs:
+            r["description"] = r.get("description") or ""
 
         planned = []
         if edited.empty:
             st.error("Add at least one step.")
         else:
-            planned = schedule(edited.to_dict("records"), draft["deadline"], start=draft["start"])
+            bd1, bd2 = st.columns([2.5, 1.5], vertical_alignment="bottom")
+            pick = bd1.selectbox("Break a step into smaller ones", range(len(recs)), key=f"bd_pick_{ver}",
+                                 format_func=lambda i: f"{recs[i]['title']} · {recs[i]['est_hours']:g} h",
+                                 help="Splits the step into 2–6 smaller steps with the same role and phase; the "
+                                      "hours stay the same in total.")
+            if bd2.button("Break down further", icon=":material/call_split:", width="stretch",
+                          disabled=recs[pick]["est_hours"] < 1, key=f"bd_go_{ver}"):
+                with st.spinner("AI is splitting the step — this usually takes under a minute" if llm_available()
+                                else "Splitting the step…"):
+                    new, how, err = break_down_step(recs[pick], draft["title"], draft.get("description") or "")
+                draft["subtasks"] = recs[:pick] + new + recs[pick + 1:]
+                draft["ver"] = ver + 1
+                draft["bd_note"] = (f"Split “{recs[pick]['title']}” into {len(new)} steps"
+                                    + (f" (AI · {how})." if how != "rules" else
+                                       f" of equal size (AI unavailable{': ' + err if err else ''})."))
+                st.rerun()
+
+            planned = schedule(recs, draft["deadline"], start=draft["start"])
             total = float(edited["est_hours"].sum())
             days = max((draft["deadline"] - draft["start"]).days, 1)
             my_roles = {r["name"] for r in draft["role_rows"] if r["member"] == user["username"]}
@@ -337,28 +469,30 @@ if draft:
                            "of study. Start soon or reduce the scope.", icon=":material/warning:")
             preview = pd.DataFrame(planned)
             preview["planned_due"] = pd.to_datetime(preview["planned_due"]).dt.strftime("%a %d %b")
-            show = ["planned_due", "title", "est_hours"] + (["role"] if draft["roles"] else [])
+            show = ["planned_due", "phase", "title", "est_hours"] + (["role"] if draft["roles"] else [])
             st.markdown("**Schedule** <span class='stm-muted'>— a buffer is kept before the real deadline</span>",
                         unsafe_allow_html=True)
-            st.dataframe(preview[show].rename(columns={"planned_due": "Finish by", "title": "Step",
+            st.dataframe(preview[show].rename(columns={"planned_due": "Finish by", "phase": "Phase", "title": "Step",
                                                        "est_hours": "Hours", "role": "Who"}),
-                         hide_index=True, use_container_width=True,
-                         column_config={"Finish by": st.column_config.TextColumn(width="small"),
-                                        "Step": st.column_config.TextColumn(width="large"),
-                                        "Hours": st.column_config.NumberColumn(width="small"),
-                                        "Who": st.column_config.TextColumn(width="medium")})
+                         hide_index=True, width="stretch", height=min(36 + 35 * len(preview), 430),
+                         column_config={"Finish by": st.column_config.TextColumn(width=90),
+                                        "Phase": st.column_config.TextColumn(width=110),
+                                        "Step": st.column_config.TextColumn(width="large" if wide else "medium"),
+                                        "Hours": st.column_config.NumberColumn(width=55),
+                                        "Who": st.column_config.TextColumn(width=120)})
 
         b1, b2 = st.columns(2)
-        if b1.button("Back to details", icon=":material/arrow_back:", use_container_width=True):
+        if b1.button("Back to details", icon=":material/arrow_back:", width="stretch"):
             del st.session_state["draft"]
             for k in [k for k in st.session_state if k.startswith("reuse_")]:
                 del st.session_state[k]
             st.rerun()
-        if b2.button("Save assignment", icon=":material/save:", type="primary", use_container_width=True,
+        if b2.button("Save assignment", icon=":material/save:", type="primary", width="stretch",
                      disabled=not planned):
             db.create_assignment(user["id"], draft["title"], draft["description"], draft["module"],
                                  draft["deadline"], draft["is_group"], draft["source"], planned,
-                                 draft["role_rows"], start_date=draft["start_date"])
+                                 draft["role_rows"], start_date=draft["start_date"],
+                                 deadline_source=saved_source(draft.get("dl")))
             del st.session_state["draft"]
             reset_inputs()
             st.session_state["saved_info"] = {"title": draft["title"], "detail": saved_detail(draft, len(planned))}
@@ -370,29 +504,49 @@ if draft:
         if f:
             html(f"<div class='stm-section'><span>Read from your guideline</span></div>"
                  f"<div style='display:flex;gap:8px;align-items:center;padding:8px 10px;border:1px solid {c['border']};"
-                 f"border-radius:10px;margin-bottom:8px'>{icon('picture_as_pdf', c['muted'])}"
-                 f"<div><div style='font-weight:600;font-size:0.82rem'>{draft['pdf_name']}</div>"
+                 f"border-radius:10px;margin-bottom:8px'>{icon('picture_as_pdf' if draft['pdf_name'].lower().endswith('.pdf') else 'article', c['muted'])}"
+                 f"<div><div style='font-weight:600;font-size:0.82rem'>{esc(draft['pdf_name'])}</div>"
                  f"<div class='stm-muted' style='font-size:0.72rem'>read by "
-                 f"{'AI' if draft['pdf_how'] == 'llm' else 'pattern matching'}</div></div></div>")
+                 f"{('AI · ' + ((draft['pdf_facts'] or {}).get('model') or '')).rstrip(' ·') if draft['pdf_how'] == 'llm' else 'pattern matching'}"
+                 f"</div></div></div>")
         else:
             html("<div class='stm-section'><span>Assignment</span></div>")
         kind = ("Group of " + str(len(draft["role_rows"]))) if draft["is_group"] else "Individual"
-        facts_rows = [("Title", draft["title"]), ("Module", module_badge(draft["module"]) or "—"),
-                      ("Start", f"{draft['start_date']:%a %d %b %Y}"), ("Deadline", f"{draft['deadline']:%a %d %b %Y}"),
+        dl_status = deadline_status(draft.get("dl"))
+        def _wrap_chip(text, colour):       # long chip texts wrap inside the narrow card
+            return chip(esc(text), colour).replace("style='", "style='white-space:normal;line-height:1.4;", 1)
+
+        facts_rows = [("Title", esc(draft["title"])), ("Module", module_badge(draft["module"]) or "—"),
+                      ("Start", f"{draft['start_date']:%a %d %b %Y}"), ("Deadline", semester.deadline_text(draft["deadline"], sem, True)
+                       + (f"<div style='margin-top:4px'>{_wrap_chip(dl_status[0], dl_status[1])}</div>"
+                          if dl_status else "")),
                       ("Type", kind)]
         html("".join(f"<div style='display:flex;gap:10px;font-size:0.8rem;padding:3px 0'>"
                      f"<span class='stm-muted' style='min-width:64px'>{k}</span><span style='font-weight:600'>{v}</span></div>"
                      for k, v in facts_rows))
+        if dl_status and dl_status[2]:          # an estimate nobody has checked yet: confirm it or change it here
+            def _review_deadline():
+                d = st.session_state["draft"]
+                d["deadline"] = st.session_state["rv_deadline"]
+                d["dl"]["edited"] = True
+
+            html(f"<style>.st-key-rv_deadline [data-testid='stDateInputField'] {{outline:2px solid {AMBER};outline-offset:1px;"
+                 f"border-radius:8px;}}</style>")
+            st.date_input("Check the deadline", draft["deadline"], min_value=clock.today(), key="rv_deadline",
+                          on_change=_review_deadline)
+            if st.button("Confirm this deadline", icon=":material/check:", key="rv_dl_ok", width="stretch"):
+                draft["dl"]["confirmed"] = True
+                st.rerun()
         if draft.get("marking"):
             top = max(x["marks"] for x in draft["marking"])
             html("<div style='font-weight:650;font-size:0.82rem;margin:10px 0 4px'>Marking scheme</div>"
                  + "".join(f"<div style='display:grid;grid-template-columns:1fr 70px 26px;gap:8px;align-items:center;"
-                           f"font-size:0.75rem;padding:2px 0'><span class='stm-ellipsis'>{x['name']}</span>"
+                           f"font-size:0.75rem;padding:2px 0'><span class='stm-ellipsis'>{esc(x['name'])}</span>"
                            f"{bar(x['marks'] / top)}<span class='stm-muted' style='text-align:right'>{x['marks']:g}</span></div>"
                            for x in draft["marking"]))
 
     if draft["role_rows"] and planned:
-        with left.container(border=True):
+        with team_slot.container(border=True):
             html("<div class='stm-section'><span>Team workload</span></div>")
             hours_by_role = {r["name"]: 0.0 for r in draft["role_rows"]}
             for row in planned:
@@ -403,8 +557,8 @@ if draft:
             for r in draft["role_rows"]:
                 who = "you" if r["member"] == user["username"] else (r["member"] or "unassigned")
                 rows += (f"<div style='font-size:0.78rem;margin:7px 0 3px;display:flex;justify-content:space-between'>"
-                         f"<span><b>{r['name']}</b> <span class='stm-muted'>· {who}</span></span>"
-                         f"<span style='font-weight:600'>{hours_by_role[r['name']]:g} h</span></div>"
+                         f"<span><b>{esc(r['name'])}</b> <span class='stm-muted'>· {esc(who)}</span></span>"
+                         f"<span style='font-weight:600;white-space:nowrap'>{hours_by_role[r['name']]:g} h</span></div>"
                          + bar(hours_by_role[r["name"]] / top))
             vals = list(hours_by_role.values())
             avg = sum(vals) / len(vals)
@@ -417,5 +571,5 @@ if draft:
         members = [r["member"] for r in draft["role_rows"] if r["member"]]
         unknown = sorted(set(members) - db.existing_usernames(members))
         if unknown:
-            left.caption(f":material/info: {', '.join(unknown)} {'has' if len(unknown) == 1 else 'have'} not signed "
+            team_slot.caption(f":material/info: {', '.join(unknown)} {'has' if len(unknown) == 1 else 'have'} not signed "
                          "in yet. They will see this assignment once they sign in with that username.")
