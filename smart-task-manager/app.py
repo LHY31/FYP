@@ -3,8 +3,8 @@ from pathlib import Path
 
 import streamlit as st
 
-from core import db
-from core.ui import esc, MODULE_PALETTE, colors, current_user, is_dark, mode, risk_color
+from core import clock, collab, db
+from core.ui import esc, due_label, MODULE_PALETTE, colors, current_user, is_dark, mode, risk_color
 
 ASSETS = Path(__file__).parent / "assets"
 st.set_page_config(page_title="Smart Task Manager", page_icon=str(ASSETS / "icon.svg"), layout="wide")
@@ -83,6 +83,68 @@ h1, h2, h3, h4 {{letter-spacing: -0.015em;}}
 inject_css()
 user = current_user()
 
+# a shared link ?join=CODE: remember the code (also across sign-in) and open the join dialog once signed in
+if "join" in st.query_params:
+    st.session_state["pending_join"] = str(st.query_params["join"]).strip().upper()[:6]
+    del st.query_params["join"]
+
+
+@st.dialog("Join a group")
+def join_dialog(prefill: str = ""):
+    st.caption("Ask your group leader for the 6-character code (it is on the Team page).")
+    code = st.text_input("Join code", value=prefill, max_chars=6, placeholder="e.g. K7Q2XM").strip().upper()
+    if len(code) < 6:
+        return
+    a = collab.find_by_code(code)
+    if not a:
+        st.error("No group assignment has this code.")
+        return
+    st.markdown(f"**{a['title']}** · leader **{a['owner']}** · due {due_label(a, user)}")
+    roles = collab.open_roles(a["id"])
+    if collab.is_member(a, db.list_roles(a["id"]), user["username"]):
+        st.info("You are already in this group — it is in My tasks.", icon=":material/check_circle:")
+        return
+    if not roles:
+        st.warning("Every role is taken. Ask the leader to add a role or give you one.", icon=":material/info:")
+        return
+    role = st.radio("Pick your role", roles)
+    if st.button("Join", type="primary", icon=":material/group_add:", width="stretch"):
+        try:
+            collab.join(code, role, user)
+            st.session_state["flash"] = f"You joined “{a['title']}” as {role}. Your steps are in My tasks."
+            st.rerun()
+        except ValueError as e:
+            st.error(str(e))
+
+
+@st.fragment(run_every=30)
+def notification_bell():
+    """Sidebar bell with the unread count; refreshes every 30 seconds without reloading the page."""
+    me = current_user()
+    last = st.session_state.get("due_sync")
+    if not last or (clock.now() - last).total_seconds() > 300:      # due / overdue reminders: every 5 minutes
+        collab.sync_due_notifications(me)
+        st.session_state["due_sync"] = clock.now()
+    n = collab.unread_count(me["id"])
+    with st.popover(f"Notifications · {n}" if n else "Notifications", width="stretch",
+                    icon=":material/notifications_active:" if n else ":material/notifications:"):
+        items = collab.list_notifications(me["id"], 25)
+        if not items:
+            st.caption("Nothing yet. You'll hear about assigned steps, reviews, comments and due dates here.")
+        elif n and st.button("Mark all as read", key="nt_all", type="tertiary", icon=":material/done_all:"):
+            collab.mark_all_read(me["id"])
+            st.rerun(scope="fragment")
+        for it in items:
+            c1, c2 = st.columns([7, 1], vertical_alignment="center")
+            weight = "600" if not it["is_read"] else "400"
+            c1.markdown(f"<div style='font-size:0.82rem;font-weight:{weight}'>{esc(it['body'])}</div>"
+                        f"<div class='stm-muted' style='font-size:0.7rem'>{it['created_at'][:16].replace('T', ' ')}"
+                        f"</div>", unsafe_allow_html=True)
+            if not it["is_read"] and c2.button("", icon=":material/done:", key=f"nt_{it['id']}", type="tertiary",
+                                               help="Mark as read"):
+                collab.mark_read(it["id"], me["id"])
+                st.rerun(scope="fragment")
+
 if user is None:
     pg = st.navigation([st.Page("views/login.py", title="Sign in", icon=":material/login:")], position="hidden")
 else:
@@ -91,6 +153,7 @@ else:
         "Plan": [st.Page("views/dashboard.py", title="Dashboard", icon=":material/dashboard:", default=True),
                  st.Page("views/new_assignment.py", title="New assignment", icon=":material/add_task:"),
                  st.Page("views/my_tasks.py", title="My tasks", icon=":material/checklist:"),
+                 st.Page("views/team.py", title="Team", icon=":material/groups:"),
                  st.Page("views/workload.py", title="Workload", icon=":material/balance:"),
                  st.Page("views/history.py", title="History", icon=":material/history:")],
         "Me": [st.Page("views/onboarding.py", title="My profile", icon=":material/person:"),
@@ -105,8 +168,13 @@ else:
         st.markdown(f"<div class='stm-user'><div class='stm-avatar'>{esc(initials[:2])}</div>"
                     f"<div><div style='font-weight:600;font-size:0.88rem'>{esc(user['username'])}</div>{risk}</div></div>",
                     unsafe_allow_html=True)
+        notification_bell()
+        if st.button("Join a group", icon=":material/group_add:", width="stretch"):
+            join_dialog()
         if st.button("Sign out", icon=":material/logout:", type="tertiary"):
             st.session_state.clear()
             st.rerun()
+    if code := st.session_state.pop("pending_join", None):
+        join_dialog(code)
 
 pg.run()

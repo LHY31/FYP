@@ -9,12 +9,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core import clock, db                                   # noqa: E402
 from core.risk import predict_student_risk, load_model  # noqa: E402
 from core.scheduler import schedule                   # noqa: E402
-from core.templates import assign_roles, build_from_template  # noqa: E402
+from core import collab                                # noqa: E402
+from core.templates import (assign_roles, build_from_template, infer_dependencies, order_by_phase,  # noqa: E402
+                            split_long_steps)
 
 db.init_db()
 T = clock.today()
 u = db.get_or_create_user("demo")
-teammate = db.get_or_create_user("alex")              # second account to show shared group work
+teammate = db.get_or_create_user("alex")              # demo group of 3: demo (leader), alex and sam
+sam = db.get_or_create_user("sam")
 with db.connect() as con:
     con.execute("DELETE FROM assignments WHERE user_id=?", (u["id"],))
 
@@ -31,13 +34,13 @@ db.set_semester(u["id"], T - timedelta(days=T.weekday()) - timedelta(weeks=9), 1
 demo = [
     ("Data Mining individual report", "DMTA", "Written report / essay", 20, 10, 8, 2, None),
     ("Mobile app group project", "MAD", "Programming / system project", 40, 14, 20, 3,
-     [("Project Manager", "demo"), ("Developer", "alex"), ("UI Designer", "")]),
+     [("Project Manager", "demo"), ("Developer", "alex"), ("UI Designer", "sam")]),
     ("Cloud computing presentation", "CC", "Presentation", 12, 3, 19, 0, None),
     ("Statistics mid-term revision", "STAT", "Exam / test revision", 10, 2, 5, 1, None),
     ("Research methods literature review", "RMCT", "Written report / essay", 16, 1, 21, 0, None),
 ]
 for title, module, tmpl, hours, ago, due, n_done, roles in demo:
-    subs = build_from_template(tmpl, hours)
+    subs = infer_dependencies(order_by_phase(split_long_steps(build_from_template(tmpl, hours))))
     subs = assign_roles(subs, [name for name, _ in roles or []])
     planned = schedule(subs, T + timedelta(days=due), start=T - timedelta(days=ago))
     aid = db.create_assignment(u["id"], title, f"Demo: {title}", module, T + timedelta(days=due), bool(roles),
@@ -47,5 +50,27 @@ for title, module, tmpl, hours, ago, due, n_done, roles in demo:
         con.execute("UPDATE assignments SET created_at=? WHERE id=?", ((T - timedelta(days=ago)).isoformat(), aid))
     for s in db.list_subtasks(aid)[:n_done]:
         db.set_subtask_status(s["id"], True)
+    if roles:
+        group_id = aid
+
+# ---------------- the demo group: statuses, a block, a review, comments, notifications, activity ----------------
+by_name = {x["username"]: x for x in (db.get_user(u["id"]), db.get_user(teammate["id"]), db.get_user(sam["id"]))}
+collab.announce_new_assignment(group_id, by_name["demo"])
+collab.log(group_id, by_name["alex"], "joined as Developer")
+collab.log(group_id, by_name["sam"], "joined as UI Designer")
+steps = db.list_subtasks(group_id)
+owner = {s["id"]: collab.owner_of_step(s, db.get_assignment(group_id), db.list_roles(group_id)) for s in steps}
+todo = [s for s in steps if s["status"] != "done"]
+first_of = lambda who: next((s for s in todo if owner[s["id"]] == who), None)
+if (s := first_of("alex")):
+    collab.set_status(s["id"], "in_progress", by_name["alex"])
+    collab.add_comment(s["id"], by_name["alex"], "Started on this — @demo can you check the API list in the brief?")
+    collab.set_status(s["id"], "done", by_name["alex"])              # alex is not the reviewer -> Ready for review
+if (s := first_of("sam")):
+    collab.set_status(s["id"], "blocked", by_name["sam"], "Waiting for the colour palette from the client")
+    collab.add_comment(s["id"], by_name["sam"], "Draft screens: https://example.com/figma-demo (links are fine)")
+if (s := first_of("demo")):
+    collab.set_status(s["id"], "in_progress", by_name["demo"])
+code = db.ensure_join_code(group_id)
 print("Demo user 'demo' created with", len(demo), "assignments. Sign in with username: demo")
-print("Teammate 'alex' is the Developer in 'Mobile app group project' — sign in as alex to see it shared.")
+print(f"Demo group 'Mobile app group project': demo leads, alex = Developer, sam = UI Designer (join code {code}).")

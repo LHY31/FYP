@@ -60,6 +60,31 @@ CREATE TABLE IF NOT EXISTS subtasks (
     role          TEXT,
     phase         TEXT             -- Prepare / Design / Implementation / Documentation & presentation
 );
+CREATE TABLE IF NOT EXISTS comments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    subtask_id    INTEGER NOT NULL REFERENCES subtasks(id) ON DELETE CASCADE,
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    body          TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notifications (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL,   -- assigned / can_start / review / changes / comment / mention / due / overdue / team
+    body          TEXT NOT NULL,
+    assignment_id INTEGER REFERENCES assignments(id) ON DELETE CASCADE,
+    subtask_id    INTEGER,         -- no FK: the step may be split or deleted later
+    created_at    TEXT NOT NULL,
+    is_read       INTEGER DEFAULT 0,
+    dedupe_key    TEXT             -- e.g. 'due:<step>:<date>' so a reminder is only sent once
+);
+CREATE TABLE IF NOT EXISTS activity (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    assignment_id INTEGER NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
+    user_id       INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    body          TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sus_responses (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -180,9 +205,16 @@ def init_db():
             con.execute("ALTER TABLE users ADD COLUMN semester_weeks INTEGER DEFAULT 14")
         cols = _columns(con, "assignments")
         for name, kind in (("semester_start", "TEXT"), ("semester_weeks", "INTEGER"),
-                           ("deadline_source", "TEXT")):    # stated / teaching_week / default / manual
+                           ("deadline_source", "TEXT"),     # stated / teaching_week / default / manual
+                           ("join_code", "TEXT"),           # 6 characters, group work only
+                           ("reviewer", "TEXT")):           # username who reviews steps (NULL = the leader)
             if name not in cols:
                 con.execute(f"ALTER TABLE assignments ADD COLUMN {name} {kind}")
+        cols = _columns(con, "subtasks")
+        for name in ("depends_on",                         # comma-separated ids of steps that must be Done first
+                     "blocked_reason", "updated_at"):
+            if name not in cols:
+                con.execute(f"ALTER TABLE subtasks ADD COLUMN {name} TEXT")
 
 
 # ---------------- users ----------------
@@ -266,13 +298,17 @@ def create_assignment(user_id, title, description, module, deadline: date, is_gr
              owner["semester_start"] if owner else None, owner["semester_weeks"] if owner else None,
              deadline_source))
         aid = cur.lastrowid
+        if is_group:
+            con.execute("UPDATE assignments SET join_code=? WHERE id=?", (_new_join_code(con), aid))
+        ids = []
         for i, s in enumerate(subtasks, start=1):
-            con.execute(
-                "INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, role, phase) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ids.append(con.execute(
+                "INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, role, phase, "
+                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (aid, i, s["title"], s.get("description", ""), float(s["est_hours"]),
                  s["planned_due"].isoformat() if isinstance(s["planned_due"], date) else s["planned_due"],
-                 s.get("role"), s.get("phase")))
+                 s.get("role"), s.get("phase"), clock.now().isoformat(timespec="seconds"))).lastrowid)
+        _save_dependencies(con, subtasks, ids)
         for r in roles or []:
             con.execute("INSERT INTO roles (assignment_id, name, member) VALUES (?, ?, ?)",
                         (aid, r["name"], _member(r.get("member"))))
@@ -359,9 +395,11 @@ def update_assignment(assignment_id: int, title: str, module: str, deadline: dat
                         (assignment_id, *keep))
         else:                                   # every old step was removed (NOT IN (NULL) would delete nothing)
             con.execute("DELETE FROM subtasks WHERE assignment_id=?", (assignment_id,))
+        ids = []
         for i, s in enumerate(subtasks, start=1):
             due = s["planned_due"].isoformat() if isinstance(s["planned_due"], date) else s["planned_due"]
             status = s.get("status") or "todo"
+            ids.append(int(s["id"]) if s.get("id") else None)
             if s.get("id"):
                 con.execute("UPDATE subtasks SET seq=?, title=?, description=?, est_hours=?, planned_due=?, status=?, "
                             "completed_at=CASE WHEN ?='done' THEN COALESCE(completed_at, ?) ELSE NULL END, role=?, "
@@ -370,11 +408,14 @@ def update_assignment(assignment_id: int, title: str, module: str, deadline: dat
                              status, clock.today().isoformat(), s.get("role"), s.get("phase"), int(s["id"]),
                              assignment_id))
             else:
-                con.execute("INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, "
-                            "status, completed_at, role, phase) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            (assignment_id, i, s["title"], s.get("description") or "", float(s["est_hours"]), due,
-                             status, clock.today().isoformat() if status == "done" else None, s.get("role"),
-                             s.get("phase")))
+                ids[-1] = con.execute(
+                    "INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, "
+                    "status, completed_at, role, phase) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (assignment_id, i, s["title"], s.get("description") or "", float(s["est_hours"]), due,
+                     status, clock.today().isoformat() if status == "done" else None, s.get("role"),
+                     s.get("phase"))).lastrowid
+        if any("after" in s for s in subtasks):
+            _save_dependencies(con, subtasks, ids)
 
 
 def replace_subtask(subtask_id: int, parts: list[dict]):
@@ -392,16 +433,67 @@ def replace_subtask(subtask_id: int, parts: list[dict]):
         total = sum(float(p["est_hours"]) for p in parts) or 1
         con.execute("UPDATE subtasks SET seq = seq + ? WHERE assignment_id=? AND seq>?",
                     (len(parts) - 1, old["assignment_id"], old["seq"]))
-        con.execute("DELETE FROM subtasks WHERE id=?", (subtask_id,))
-        cum = 0.0
+        cum, new_ids = 0.0, []
         for k, p in enumerate(parts):
             cum += float(p["est_hours"])
             due = begin + (end - begin) * (cum / total) if k < len(parts) - 1 else end
-            con.execute("INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, "
-                        "role, phase) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (old["assignment_id"], old["seq"] + k, p["title"], p.get("description") or "",
-                         float(p["est_hours"]), (due if isinstance(due, date) else end).isoformat(),
-                         p.get("role", old["role"]), p.get("phase", old["phase"])))
+            # part 1 waits for what the old step waited for; every later part waits for the part before it
+            deps = old["depends_on"] if k == 0 else str(new_ids[-1])
+            new_ids.append(con.execute(
+                "INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, "
+                "role, phase, depends_on) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (old["assignment_id"], old["seq"] + k, p["title"], p.get("description") or "",
+                 float(p["est_hours"]), (due if isinstance(due, date) else end).isoformat(),
+                 p.get("role", old["role"]), p.get("phase", old["phase"]), deps)).lastrowid)
+        con.execute("UPDATE comments SET subtask_id=? WHERE subtask_id=?", (new_ids[0], subtask_id))
+        for row in con.execute("SELECT id, depends_on FROM subtasks WHERE assignment_id=? AND depends_on IS NOT NULL",
+                               (old["assignment_id"],)).fetchall():      # whoever waited for it now waits for the last part
+            ids = [x for x in (row["depends_on"] or "").split(",") if x]
+            if str(subtask_id) in ids:
+                ids = [str(new_ids[-1]) if x == str(subtask_id) else x for x in ids]
+                con.execute("UPDATE subtasks SET depends_on=? WHERE id=?", (",".join(ids), row["id"]))
+        con.execute("DELETE FROM subtasks WHERE id=?", (subtask_id,))
+
+
+JOIN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"         # no 0/O or 1/I, easy to read out loud
+
+
+def _new_join_code(con) -> str:
+    while True:
+        code = "".join(secrets.choice(JOIN_ALPHABET) for _ in range(6))
+        if not con.execute("SELECT 1 FROM assignments WHERE join_code=?", (code,)).fetchone():
+            return code
+
+
+def ensure_join_code(assignment_id: int) -> str:
+    with connect() as con:
+        row = con.execute("SELECT join_code FROM assignments WHERE id=?", (assignment_id,)).fetchone()
+        if row and row["join_code"]:
+            return row["join_code"]
+        code = _new_join_code(con)
+        con.execute("UPDATE assignments SET join_code=? WHERE id=?", (code, assignment_id))
+        return code
+
+
+def _save_dependencies(con, subtasks: list[dict], ids: list[int]):
+    """Steps refer to the steps they wait for by title ('after': [titles]); store them as ids."""
+    by_title = {}
+    for s, sid in zip(subtasks, ids):
+        by_title.setdefault(str(s["title"]).strip().lower(), sid)
+    for s, sid in zip(subtasks, ids):
+        after = s.get("after")
+        if after is None or isinstance(after, float):            # NaN from a table
+            after = []
+        deps = [by_title[t.strip().lower()] for t in after if isinstance(t, str) and t.strip().lower() in by_title]
+        deps = [d for d in dict.fromkeys(deps) if d != sid]
+        con.execute("UPDATE subtasks SET depends_on=? WHERE id=?", (",".join(map(str, deps)) or None, sid))
+
+
+def get_assignment(assignment_id: int) -> dict | None:
+    with connect() as con:
+        row = con.execute("SELECT a.*, u.username AS owner FROM assignments a JOIN users u ON u.id = a.user_id "
+                          "WHERE a.id=?", (assignment_id,)).fetchone()
+    return dict(row) if row else None
 
 
 def delete_assignment(assignment_id: int):

@@ -17,8 +17,8 @@ from datetime import date, timedelta
 from core import clock
 from core.semester import Semester, resolve_deadline
 
-from core.templates import (assign_roles, ensure_member_steps, match_template, member_role_names, normalise_phase,
-                            order_by_phase, plan_from_guideline, split_long_steps)
+from core.templates import (assign_roles, ensure_member_steps, infer_dependencies, match_template, member_role_names,
+                            normalise_phase, order_by_phase, plan_from_guideline, split_long_steps)
 
 SYSTEM_PROMPT = """You are an academic planning assistant for university students.
 Break the assignment into concrete, ordered steps that the student (or group) can start immediately.
@@ -27,6 +27,9 @@ Rules:
   For non-software work, Design = research / planning / outline and Implementation = doing the main work
   (writing, analysis, building). Skip a phase only if nothing belongs in it.
 - Order the steps by dependency (e.g. ERD before tables, tables before queries, draft before proofreading).
+- "after" lists the numbers (1 = the first step in your list) of EARLIER steps that must be finished before this
+  step can start — real hand-offs only (tables after the ERD; each member's queries after the tables;
+  integration test after everyone's parts; submission last). Use [] when a step can start straight away.
 - Every step takes at most 6 hours. Split anything bigger into smaller steps.
 - Cover EVERY deliverable and requirement in the brief, not only the marking-scheme items: e.g. workload
   matrix, personal reflection, test data, documentation, presentation rehearsal, final submission.
@@ -38,7 +41,7 @@ Rules:
 {roles_rule}
 - Aim for {n_steps} steps.
 Respond with JSON only, in this exact shape:
-{{"subtasks": [{{"phase": "Design", "title": "...", "description": "...", "est_hours": 2.5{role_field}}}]}}"""
+{{"subtasks": [{{"phase": "Design", "title": "...", "description": "...", "est_hours": 2.5, "after": []{role_field}}}]}}"""
 
 
 def _get_secret(name, default=None):
@@ -328,11 +331,15 @@ def validate_subtasks(data: dict, roles: list[str] | None = None) -> list[dict]:
             raise ValueError("est_hours is not a number")
         hours = min(max(hours, 0.5), 40)
         row = {"title": title[:120], "description": str(it.get("description", "")).strip()[:300],
-               "est_hours": round(hours * 2) / 2, "phase": normalise_phase(it.get("phase"))}
+               "est_hours": round(hours * 2) / 2, "phase": normalise_phase(it.get("phase")),
+               "after_n": it.get("after") if isinstance(it.get("after"), list) else []}
         if roles:
             row["role"] = _match_role(it.get("role"), roles)
         clean.append(row)
-    clean = order_by_phase(split_long_steps(clean))
+    for i, row in enumerate(clean):                  # step numbers -> titles of EARLIER steps (no cycles)
+        nums = [int(n) for n in row.pop("after_n") if str(n).strip().isdigit()]
+        row["after"] = list(dict.fromkeys(clean[n - 1]["title"] for n in nums if 1 <= n <= i))
+    clean = infer_dependencies(order_by_phase(split_long_steps(clean)))
     if roles and any(r["role"] is None for r in clean):
         return assign_roles(clean, roles)      # steps the model left without a (valid) role get one from us
     return clean

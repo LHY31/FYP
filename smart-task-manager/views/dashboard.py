@@ -4,7 +4,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from core import clock, db, semester
+from core import clock, collab, semester
 from core.ui import (due_label, estimated_chip, is_estimated, user_semester, esc, bar, chip, colors, current_user, empty_state, html, load_overview, module_badge, module_code,
                      module_color, module_index, onboarding_nudge, page_header, risk_color, risk_pill, show_chart,
                      start_of)
@@ -97,7 +97,13 @@ we = ws + timedelta(days=6)
 
 
 def toggle(sid, key):
-    db.set_subtask_status(sid, st.session_state[key])
+    """Tick = Done (in group work a member's tick sends the step to the reviewer); untick = back to To do."""
+    try:
+        final = collab.set_status(sid, "done" if st.session_state[key] else "todo", user)
+        if final == "review":
+            st.session_state["flash"] = "Sent to the reviewer — it becomes Done when they approve it."
+    except ValueError as e:
+        st.session_state["flash"] = str(e)
 
 
 with st.container(border=True):
@@ -142,9 +148,11 @@ with st.container(border=True):
             for a, s in steps:
                 done = s["status"] == "done"
                 with st.container(key=f"mod{module_index(a['module'])}-{s['id']}"):
+                    tag = {"review": " · in review", "blocked": " · blocked", "in_progress": " · started"}
                     html(f"<div title='{esc(a['title'])}' style='font-size:0.66rem;font-weight:700;"
                          f"color:{module_color(a['module'])}'>"
-                         f"{esc(module_code(a['module']) or a['title'][:10])} · {s['est_hours']:g} h</div>")
+                         f"{esc(module_code(a['module']) or a['title'][:10])} · {s['est_hours']:g} h"
+                         f"{tag.get(s['status'], '')}</div>")
                     key = f"wk_{s['id']}"
                     st.checkbox(f"~~{s['title']}~~" if done else s["title"], value=done, key=key,
                                 on_change=toggle, args=(s["id"], key))

@@ -321,8 +321,10 @@ def _half(x: float) -> float:
 
 
 def split_long_steps(steps: list[dict], max_hours: float = MAX_STEP_HOURS) -> list[dict]:
-    """Steps longer than max_hours become 'Title (part 1 of 2)', ... with the hours shared out."""
-    out = []
+    """Steps longer than max_hours become 'Title (part 1 of 2)', ... with the hours shared out.
+    Part 1 waits for what the step waited for, each later part for the part before it, and steps that waited
+    for the long step now wait for its last part."""
+    out, mapping = [], {}
     for s in steps:
         h = float(s["est_hours"])
         if h <= max_hours:
@@ -331,9 +333,81 @@ def split_long_steps(steps: list[dict], max_hours: float = MAX_STEP_HOURS) -> li
         n = int(-(-h // max_hours))
         parts = [_half(h / n)] * n
         parts[-1] = max(0.5, round((h - sum(parts[:-1])) * 2) / 2)
-        for k, ph in enumerate(parts, 1):
-            out.append({**s, "title": f"{s['title']} (part {k} of {n})"[:120], "est_hours": ph})
-    return out
+        titles = [f"{s['title']} (part {k} of {n})"[:120] for k in range(1, n + 1)]
+        for k, ph in enumerate(parts):
+            out.append({**s, "title": titles[k], "est_hours": ph,
+                        "after": list(s.get("after") or []) if k == 0 else [titles[k - 1]]})
+        mapping[s["title"]] = [titles[-1]]
+    return remap_after(out, mapping) if mapping else out
+
+
+_MEMBER_PREFIX = re.compile(r"(?i)^(member\s+\d+)\s*:")
+
+
+def _member_prefix(title: str) -> str:
+    m = _MEMBER_PREFIX.match(title or "")
+    return m.group(1).lower() if m else ""
+
+
+def remap_after(steps: list[dict], mapping: dict) -> list[dict]:
+    """Point 'after' at renamed / split / copied steps. When a step was copied per member, 'Member 2: X' waits for
+    the Member 2 copy only; other steps wait for every copy."""
+    for s in steps:
+        new = []
+        for t in s.get("after") or []:
+            targets = mapping.get(t, [t])
+            pre = _member_prefix(s["title"])
+            same = [x for x in targets if pre and _member_prefix(x) == pre]
+            new += same or targets
+        s["after"] = [t for t in dict.fromkeys(new) if t != s["title"]]
+    return steps
+
+
+# obvious hand-offs: (steps that match WHO, wait for earlier steps that match WHAT)
+_DEP_RULES = [
+    (r"\btables?\b|create (the )?database|referential|implement (the )?(design|schema|database)|database schema|"
+     r"complete together: implementation \(part 1",
+     r"\berd\b|entity|logical design|normali[sz]|3nf|complete together: design|data model"),
+    (r"quer(y|ies)|trigger|procedure|t-sql|\bfunction\b|test data|optimi[sz]",
+     r"\btables?\b|create (the )?database|referential|complete together: implementation \(part 1|database schema"),
+    (r"integrat|full test|system test|end-to-end", r"__IMPLEMENTATION__"),
+    (r"rehears|presentation|\bdemo\b|slides", r"integrat|full test|system test|compile|final report"),
+    (r"final check|submit|submission", r"__DOCS__"),
+    (r"write (the )?(first )?draft|write (the )?(report|essay|sections)", r"outline|research|literature|plan the"),
+    (r"revise|proofread|improve the draft", r"draft"),
+]
+
+
+def infer_dependencies(steps: list[dict]) -> list[dict]:
+    """Add obvious 'after' links (e.g. tables wait for the ERD) on top of the links a plan already has. Only
+    earlier steps are used, so there are no cycles; per-member build steps wait for the same member's design."""
+    for i, s in enumerate(steps):
+        title, after = s["title"].lower(), list(s.get("after") or [])      # keep links the plan already has
+        for who, what in _DEP_RULES:
+            if not re.search(who, title):
+                continue
+            for e in steps[:i]:
+                et = e["title"].lower()
+                if what == "__IMPLEMENTATION__":
+                    hit = e.get("phase") == "Implementation"
+                elif what == "__DOCS__":
+                    hit = e.get("phase") == "Documentation & presentation"
+                else:
+                    hit = re.search(what, et) and not re.search(who, et)
+                if hit:
+                    after.append(e["title"])
+        s["after"] = list(dict.fromkeys(after))[:12]
+    return link_member_steps(steps)
+
+
+def link_member_steps(steps: list[dict]) -> list[dict]:
+    """Member 2's implementation steps wait for Member 2's design steps (earlier in the plan)."""
+    for i, s in enumerate(steps):
+        pre = _member_prefix(s["title"])
+        if pre and s.get("phase") == "Implementation":
+            own = [e["title"] for e in steps[:i] if _member_prefix(e["title"]) == pre and e.get("phase") == "Design"]
+            s["after"] = list(dict.fromkeys((s.get("after") or []) + own))
+    return steps
 
 
 _MEMBER_HEAD = re.compile(r"^\s*Member\s+(\d{1,2})\s*[—–\-:]+\s*(.{3,80}?)\s*$", re.I)
@@ -511,14 +585,14 @@ def plan_from_guideline(guideline_text: str | None, fallback_template: str, tota
     text = guideline_text or ""
     members = find_member_sections(text)
     if members:
-        return build_member_plan(text, roles, total_hours), "members", len(members)
+        return infer_dependencies(build_member_plan(text, roles, total_hours)), "members", len(members)
     comps = find_marking_components(text) if text else []
     hours = total_hours or TEMPLATES[fallback_template]["default_hours"]
     if comps:
         steps, kind, n = build_from_rubric(comps, hours), "rubric", len(comps)
     else:
         steps, kind, n = build_from_template(fallback_template, total_hours), "template", 0
-    return order_by_phase(split_long_steps(steps)), kind, n
+    return infer_dependencies(order_by_phase(split_long_steps(steps))), kind, n
 
 
 # ---------------- make sure per-member work really is per member (used after the AI plan) ----------------
@@ -534,10 +608,15 @@ def _short_role(role: str) -> str:
     return role.split(" — ")[0].strip()
 
 
+_COPIES: dict = {}          # original title -> titles of its per-member copies (filled by _per_role)
+
+
 def _per_role(step: dict, title: str, roles: list[str], hours: float | None = None) -> list[dict]:
     h = float(min(MAX_STEP_HOURS, max(1.0, hours if hours is not None else float(step["est_hours"]))))
-    return [{**step, "title": f"{_short_role(r)}: {title[0].upper() + title[1:]}"[:120], "role": r, "est_hours": h}
-            for r in roles]
+    copies = [{**step, "title": f"{_short_role(r)}: {title[0].upper() + title[1:]}"[:120], "role": r, "est_hours": h,
+               "after": list(step.get("after") or [])} for r in roles]
+    _COPIES[step["title"]] = [c["title"] for c in copies]
+    return copies
 
 
 def ensure_member_steps(steps: list[dict], roles: list[str], text: str | None) -> list[dict]:
@@ -545,6 +624,7 @@ def ensure_member_steps(steps: list[dict], roles: list[str], text: str | None) -
     one shared step. Expand such steps into one step per role, and add any per-member work that is missing."""
     if not roles or not text:
         return steps
+    _COPIES.clear()
     out = list(steps)
 
     def has_step(role, keys):
@@ -587,7 +667,8 @@ def ensure_member_steps(steps: list[dict], roles: list[str], text: str | None) -
                                  f"{m['area'].lower()}".replace("  ", " ")[:120],
                         "description": f"All numbered {m.get('noun', 'tasks')} in the '{m['area']}' section.",
                         "est_hours": float(min(MAX_STEP_HOURS, max(3, m["items"] or 4))), "role": r})
-    return compact_member_steps(order_by_phase(out))
+    out = remap_after(out, dict(_COPIES))
+    return compact_member_steps(link_member_steps(order_by_phase(out)))
 
 
 def compact_member_steps(steps: list[dict], limit: int = MAX_GROUP_STEPS) -> list[dict]:
@@ -596,7 +677,7 @@ def compact_member_steps(steps: list[dict], limit: int = MAX_GROUP_STEPS) -> lis
     if len(steps) <= limit:
         return steps
     prefix = re.compile(r"(?i)^(member\s+\d+)\s*:\s*")
-    out = []
+    out, mapping = [], {}
     for s in steps:
         m = prefix.match(s["title"])
         last = next((x for x in reversed(out) if x.get("role") == s.get("role")), None) if m else None
@@ -604,8 +685,14 @@ def compact_member_steps(steps: list[dict], limit: int = MAX_GROUP_STEPS) -> lis
         if (m and lm and last.get("phase") == s.get("phase") and lm.group(1).lower() == m.group(1).lower()
                 and float(last["est_hours"]) + float(s["est_hours"]) <= MAX_STEP_HOURS):
             rest = prefix.sub("", s["title"])
+            old_title = last["title"]
             last["title"] = f"{last['title']}; {rest[0].lower()}{rest[1:]}"[:160]
             last["est_hours"] = float(last["est_hours"]) + float(s["est_hours"])
+            last["after"] = list(dict.fromkeys((last.get("after") or []) + (s.get("after") or [])))
+            for t, new_t in list(mapping.items()):
+                if new_t == [old_title]:
+                    mapping[t] = [last["title"]]
+            mapping[old_title] = mapping[s["title"]] = [last["title"]]
             continue
         out.append(dict(s))
-    return out
+    return remap_after(out, mapping) if mapping else out

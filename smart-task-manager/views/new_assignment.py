@@ -3,12 +3,13 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
-from core import clock, db, semester
+from core import clock, collab, db, semester
 from core.llm import (GUIDELINE_TYPES, analyse_guideline, break_down_step, decompose, extract_guideline_text,
                       llm_available)
 from core.scheduler import schedule
 from core.templates import (TEMPLATES, assign_roles, build_from_template, find_marking_components, find_member_sections,
-                            match_template, order_by_phase, plan_from_guideline, split_long_steps, suggest_roles)
+                            infer_dependencies, match_template, order_by_phase, plan_from_guideline, split_long_steps,
+                            suggest_roles)
 from core.ui import esc, risk_color, user_semester, bar, chip, colors, current_user, html, icon, module_badge, page_header
 
 user = current_user()
@@ -48,13 +49,21 @@ if saved:
     with st.container(border=True):
         html(f"<div style='text-align:center;padding:22px 8px 4px'>{icon('task_alt', c['primary'], '2.4rem')}"
              f"<div style='font-weight:700;font-size:1.1rem;margin-top:6px'>Saved “{esc(saved['title'])}”</div>"
-             f"<div class='stm-muted' style='margin-top:4px'>{saved['detail']}</div></div>")
+             f"<div class='stm-muted' style='margin-top:4px'>{esc(saved['detail'])}</div></div>")
+        if code := st.session_state.get("saved_code"):
+            html(f"<div style='text-align:center;margin:10px 0 4px'><span class='stm-muted'>Join code for your "
+                 f"teammates</span><br><span style='font-size:1.7rem;font-weight:750;letter-spacing:.2em'>"
+                 f"{esc(code)}</span><br><span class='stm-muted' style='font-size:0.8rem'>They use Join a group in "
+                 f"the sidebar and pick an open role. The code and a share link are also on the Team page.</span>"
+                 f"</div>")
         _, m1, m2, _ = st.columns([1, 1.2, 1.2, 1])
         if m1.button("Open My tasks", icon=":material/checklist:", type="primary", width="stretch"):
             st.session_state.pop("saved_info", None)
+            st.session_state.pop("saved_code", None)
             st.switch_page("views/my_tasks.py")
         if m2.button("Add another", icon=":material/add:", width="stretch"):
             st.session_state.pop("saved_info", None)
+            st.session_state.pop("saved_code", None)
             st.rerun()
         st.write("")
     st.stop()
@@ -288,7 +297,8 @@ def build_draft():
             subs, err = assign_roles(subs, roles), None
         else:
             used = tmpl
-            subs = assign_roles(order_by_phase(split_long_steps(build_from_template(used, hours or None))), roles)
+            subs = assign_roles(infer_dependencies(order_by_phase(split_long_steps(build_from_template(used, hours or None)))),
+                                roles)
             source, err = "template", None
     saved_desc = description.strip()
     if pdf_text:
@@ -323,9 +333,12 @@ if quick:
     d = build_draft()
     if d:
         planned = schedule(d["subtasks"], d["deadline"], start=d["start"])
-        db.create_assignment(user["id"], d["title"], d["description"], d["module"], d["deadline"], d["is_group"],
+        new_id = db.create_assignment(user["id"], d["title"], d["description"], d["module"], d["deadline"], d["is_group"],
                              d["source"], planned, d["role_rows"], start_date=d["start_date"],
                              deadline_source=saved_source(d.get("dl")))
+        if d["is_group"]:
+            collab.announce_new_assignment(new_id, user)
+            st.session_state["saved_code"] = db.ensure_join_code(new_id)
         st.session_state.pop("draft", None)
         reset_inputs()
         st.session_state["saved_info"] = {"title": d["title"], "detail": saved_detail(d, len(planned))
@@ -391,20 +404,24 @@ if draft:
             st.success(note, icon=":material/call_split:")
         metric_slot = st.container()
         ver = draft.get("ver", 0)
-        cols = ["title", "est_hours"] + (["role"] if draft["roles"] else []) + ["description"]
+        cols = ["title", "est_hours"] + (["role"] if draft["roles"] else []) + ["after", "description"]
+        base = order_by_phase([dict(s) for s in draft["subtasks"]])
+        for s_ in base:                                   # 'after' = titles of the steps this one waits for
+            s_["after"] = [t for t in (s_.get("after") or []) if isinstance(t, str)]
         config = {
-            "title": st.column_config.TextColumn("Step", required=True,
-                                                 width=380 if wide else 250 if draft["roles"] else 300),
-            "description": st.column_config.TextColumn("What 'done' looks like",
-                                                       width=260 if wide else 120 if draft["roles"] else 170),
+            "title": st.column_config.TextColumn("Step", required=True, width=330 if wide else 230),
+            "description": st.column_config.TextColumn("What 'done' looks like", width=170 if wide else 150),
             "est_hours": st.column_config.NumberColumn("Hours", min_value=0.5, max_value=80, step=0.5, required=True,
-                                                       width=70),
+                                                       width=65 if wide else 60),
+            "after": st.column_config.MultiselectColumn(
+                "After", options=list(dict.fromkeys(s_["title"] for s_ in base)), width=160 if wide else 130,
+                help="Steps that must be Done before this one can start (hand-offs). The owner is notified when "
+                     "they are."),
         }
         if draft["roles"]:
             config["role"] = st.column_config.SelectboxColumn("Who", options=draft["roles"], required=True,
-                                                              width=150 if wide else 95)
+                                                              width=140)
         # one table per phase, with the phase as a group header
-        base = order_by_phase([dict(s) for s in draft["subtasks"]])
         phases = list(dict.fromkeys(s["phase"] for s in base))
         parts = []
         for i, ph in enumerate(phases):
@@ -423,11 +440,17 @@ if draft:
                    "Delete to remove it.")
 
         def _clean(r: dict) -> dict:
-            return {k: (None if not isinstance(v, (list, dict)) and pd.isna(v) else v) for k, v in r.items()}
+            out = {}
+            for k, v in r.items():
+                if hasattr(v, "tolist"):                  # list cells can come back as numpy arrays
+                    v = v.tolist()
+                out[k] = None if not isinstance(v, (list, dict)) and pd.isna(v) else v
+            return out
 
         recs = [_clean(r) for r in edited.to_dict("records")]
         for r in recs:
             r["description"] = r.get("description") or ""
+            r["after"] = [t for t in (r.get("after") or []) if isinstance(t, str)]
 
         planned = []
         if edited.empty:
@@ -443,6 +466,11 @@ if draft:
                 with st.spinner("AI is splitting the step — this usually takes under a minute" if llm_available()
                                 else "Splitting the step…"):
                     new, how, err = break_down_step(recs[pick], draft["title"], draft.get("description") or "")
+                old_title = recs[pick]["title"]
+                for k, part in enumerate(new):            # keep the hand-offs: part 1 waits like the old step,
+                    part["after"] = list(recs[pick].get("after") or []) if k == 0 else [new[k - 1]["title"]]
+                for r in recs:                            # and whoever waited for it now waits for the last part
+                    r["after"] = [new[-1]["title"] if t == old_title else t for t in (r.get("after") or [])]
                 draft["subtasks"] = recs[:pick] + new + recs[pick + 1:]
                 draft["ver"] = ver + 1
                 draft["bd_note"] = (f"Split “{recs[pick]['title']}” into {len(new)} steps"
@@ -489,10 +517,13 @@ if draft:
             st.rerun()
         if b2.button("Save assignment", icon=":material/save:", type="primary", width="stretch",
                      disabled=not planned):
-            db.create_assignment(user["id"], draft["title"], draft["description"], draft["module"],
+            new_id = db.create_assignment(user["id"], draft["title"], draft["description"], draft["module"],
                                  draft["deadline"], draft["is_group"], draft["source"], planned,
                                  draft["role_rows"], start_date=draft["start_date"],
                                  deadline_source=saved_source(draft.get("dl")))
+            if draft["is_group"]:
+                collab.announce_new_assignment(new_id, user)
+                st.session_state["saved_code"] = db.ensure_join_code(new_id)
             del st.session_state["draft"]
             reset_inputs()
             st.session_state["saved_info"] = {"title": draft["title"], "detail": saved_detail(draft, len(planned))}
