@@ -96,11 +96,35 @@ def match_template(text: str) -> str:
     return best
 
 
-def build_from_template(name: str, total_hours: float | None = None) -> list[dict]:
+MAX_SUBMIT_HOURS = 2.0          # submitting is a short job, however big the assignment is
+
+
+def is_submission(step: dict) -> bool:
+    """The final submission step (not the Turnitin check)."""
+    return step.get("kind") == "submit" or (step.get("kind") != "turnitin"
+                                            and bool(re.search(r"(?i)\bsubmi(t|ssion)\b", step.get("title", ""))))
+
+
+def group_hours(default_hours: float, members: int) -> float:
+    """Estimated total for a group when the student gives no hours: more people -> more work in total
+    (2 people share the individual estimate; every extra person adds half of it)."""
+    return default_hours * max(1.0, members / 2)
+
+
+def build_from_template(name: str, total_hours: float | None = None, members: int = 1) -> list[dict]:
+    """Template steps with hours from their shares. The submission step is kept short (at most MAX_SUBMIT_HOURS)
+    and the hours it would have had are shared out over the other steps, so the total stays the same."""
     t = TEMPLATES[name]
-    total = total_hours or t["default_hours"]
-    return [{"title": title, "description": desc, "est_hours": max(0.5, round(total * share * 2) / 2)}
-            for title, desc, share in t["steps"]]
+    total = total_hours or group_hours(t["default_hours"], members)
+    rows = [{"title": title, "description": desc, "share": share} for title, desc, share in t["steps"]]
+    fixed = {i: min(total * r["share"], MAX_SUBMIT_HOURS) for i, r in enumerate(rows) if is_submission(r)}
+    rest = sum(r["share"] for i, r in enumerate(rows) if i not in fixed) or 1
+    left = total - sum(fixed.values())
+    out = []
+    for i, r in enumerate(rows):
+        h = fixed[i] if i in fixed else left * r["share"] / rest
+        out.append({"title": r["title"], "description": r["description"], "est_hours": max(0.5, round(h * 2) / 2)})
+    return out
 
 
 # Which kinds of step suit which kind of role. Matched against the role name the user typed.
@@ -141,6 +165,9 @@ def assign_roles(subtasks: list[dict], roles: list[str]) -> list[dict]:
                 for kw in kws]
 
     role_skills = {r: skills(r) for r in roles}
+    for s in subtasks:                                   # the leader (first role) submits, as with the Turnitin rule
+        if is_submission(s) and s.get("role") not in load:
+            s["role"] = roles[0]
     for s in subtasks:                                   # steps that already have a valid role keep it
         if s.get("role") in load:
             load[s["role"]] += float(s["est_hours"])
@@ -155,7 +182,47 @@ def assign_roles(subtasks: list[dict], roles: list[str]) -> list[dict]:
             best = min(roles, key=lambda r: load[r])
         s["role"] = best
         load[best] += float(s["est_hours"])
-    return subtasks
+    return give_everyone_work(subtasks, roles)
+
+
+def _movable(step: dict) -> bool:
+    return step.get("kind") not in ("submit", "turnitin") and not _NO_SPLIT.search(step["title"])
+
+
+def give_everyone_work(steps: list[dict], roles: list[str]) -> list[dict]:
+    """A role with no step gets one: first a step moved from the busiest member who has two or more, else the
+    longest step is split in two and the idle member does the second half. The submission and Turnitin steps
+    never move."""
+    for _ in range(len(roles) * 4):
+        count = {r: 0 for r in roles}
+        load = {r: 0.0 for r in roles}
+        for s in steps:
+            if s.get("role") in count:
+                count[s["role"]] += 1
+                load[s["role"]] += float(s["est_hours"])
+        idle = [r for r in roles if count[r] == 0]
+        if not idle:
+            break
+        donors = sorted((r for r in roles if count[r] >= 2), key=lambda r: -load[r])
+        spare = [s for s in steps if donors and s.get("role") == donors[0] and _movable(s)]
+        if spare:
+            max(spare, key=lambda s: float(s["est_hours"]))["role"] = idle[0]
+            continue
+        big = [s for s in steps if _movable(s) and float(s["est_hours"]) >= 1]
+        if not big:
+            break
+        s = max(big, key=lambda x: float(x["est_hours"]))
+        h = float(s["est_hours"])
+        first = max(0.5, round(h) / 2)                      # half of it, in whole half-hours
+        titles = [t[:120] for t in part_names(s, 2)]
+        if titles[0] == titles[1] or any(t in {x["title"] for x in steps} for t in titles):
+            titles = [f"{s['title']} (part 1 of 2)"[:120], f"{s['title']} (part 2 of 2)"[:120]]
+        a = {**s, "title": titles[0], "est_hours": first, "after": list(s.get("after") or [])}
+        b = {**s, "title": titles[1], "est_hours": max(0.5, h - first), "role": idle[0],
+             "after": list(s.get("after") or [])}
+        i = steps.index(s)
+        steps = remap_after(steps[:i] + [a, b] + steps[i + 1:], {s["title"]: titles})
+    return steps
 
 
 # Suggested group roles for each kind of assignment (first role goes to the person creating it).
@@ -413,7 +480,7 @@ def split_long_steps(steps: list[dict], max_hours: float = MAX_STEP_HOURS) -> li
     for s in steps:
         h = float(s["est_hours"])
         if h <= max_hours or s.get("kind") in ("submit", "turnitin") or _NO_SPLIT.search(s["title"]):
-            out.append(s)
+            out.append({**s, "est_hours": min(h, MAX_SUBMIT_HOURS)} if is_submission(s) else s)
             continue
         n = int(-(-h // max_hours))
         # whole half-hours, spread evenly (the remainder is shared out, so no part is longer than max_hours)
@@ -758,7 +825,7 @@ def plan_from_guideline(guideline_text: str | None, fallback_template: str, tota
                 x["units"] = units
         steps = per_member_rubric(steps, roles or [], text)
     else:
-        steps, kind, n = build_from_template(fallback_template, total_hours), "template", 0
+        steps, kind, n = build_from_template(fallback_template, total_hours, len(roles or [])), "template", 0
     return infer_dependencies(order_by_phase(split_long_steps(steps))), kind, n
 
 

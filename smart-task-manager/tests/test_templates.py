@@ -67,7 +67,7 @@ def test_split_long_steps_but_never_the_submission():
     parts = [s for s in out if s["title"].startswith("Write the report")]
     assert len(parts) == 3 and all(s["est_hours"] <= tp.MAX_STEP_HOURS for s in parts)
     assert sum(s["est_hours"] for s in parts) == 14
-    assert any(s["title"] == "Submit the final report" and s["est_hours"] == 8 for s in out)
+    assert any(s["title"] == "Submit the final report" and s["est_hours"] == tp.MAX_SUBMIT_HOURS for s in out)
     assert any(s["title"] == "Run the Turnitin check" and s["est_hours"] == 7 for s in out)
 
 
@@ -86,3 +86,46 @@ def test_marking_components_from_rubric():
     assert [c["name"] for c in comps][:4] == ["Introduction", "Literature review", "Methodology", "Results"]
     plan = tp.build_from_rubric(comps, 40)
     assert plan[-1]["kind"] == "submit"
+
+
+# ---------------- BUG-05: the submission step stays short ----------------
+@pytest.mark.parametrize("name", list(tp.TEMPLATES))
+@pytest.mark.parametrize("hours", [10, 120, 300])
+def test_submission_step_is_short_and_total_is_kept(name, hours):
+    steps = tp.build_from_template(name, hours)
+    assert all(s["est_hours"] <= tp.MAX_SUBMIT_HOURS for s in steps if tp.is_submission(s))
+    assert sum(s["est_hours"] for s in steps) == pytest.approx(hours, abs=len(steps) * 0.5)
+
+
+def test_ai_submission_step_is_capped():
+    out = tp.split_long_steps([{"title": "Write", "est_hours": 5}, {"title": "Submit the report", "est_hours": 10}])
+    assert next(s for s in out if s["title"] == "Submit the report")["est_hours"] == tp.MAX_SUBMIT_HOURS
+    assert not tp.is_submission({"title": "Run the Turnitin check", "kind": "turnitin"})
+
+
+# ---------------- BUG-06: every member gets work ----------------
+def test_group_hours_scale_with_members():
+    assert tp.group_hours(10, 1) == tp.group_hours(10, 2) == 10
+    assert tp.group_hours(10, 4) == 20 and tp.group_hours(10, 10) == 50
+    assert sum(s["est_hours"] for s in tp.build_from_template("General assignment", None, 10)) == pytest.approx(50, abs=3)
+    assert sum(s["est_hours"] for s in tp.build_from_template("General assignment", 12, 10)) == pytest.approx(12, abs=3)
+
+
+@pytest.mark.parametrize("name", list(tp.TEMPLATES))
+@pytest.mark.parametrize("n", [5, 7, 10, 12])
+def test_every_member_gets_work_with_a_template(name, n):
+    roles = [f"Member {i}" for i in range(1, n + 1)]
+    steps = tp.assign_roles(tp.infer_dependencies(tp.order_by_phase(tp.split_long_steps(
+        tp.build_from_template(name, None, n)))), roles)
+    assert {s["role"] for s in steps} == set(roles)
+    titles = [s["title"] for s in steps]
+    assert len(titles) == len(set(titles))                              # no duplicate step names
+    assert all(t in titles for s in steps for t in s.get("after") or [])  # no broken dependencies
+
+
+def test_split_for_an_idle_member_keeps_hours_and_never_moves_submit():
+    steps = tp.give_everyone_work([{"title": "Write the report", "est_hours": 4, "role": "A"},
+                                   {"title": "Submit", "est_hours": 0.5, "role": "A"}], ["A", "B", "C"])
+    assert {s["role"] for s in steps} == {"A", "B", "C"}
+    assert sum(s["est_hours"] for s in steps) == 4.5
+    assert next(s for s in steps if s["title"] == "Submit")["role"] == "A"

@@ -78,9 +78,8 @@ def test_zero_and_300_hours(hours):
         assert sum(s["est_hours"] for s in steps) == pytest.approx(300, abs=len(steps))
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-05 (open): the submission step takes its share of the total hours "
-                                       "(15 h of 300 h) and is never split")
 def test_submit_step_stays_small_with_300_hours():
+    """BUG-05 (fixed): the submission step is at most 2 h; its share goes to the work steps."""
     u = make_user("h300b")
     create(new_form(u, "Hours 300 submit", days=30, hours=300))
     steps = db.list_subtasks(db.list_assignments(u["id"])[0]["id"])
@@ -101,9 +100,8 @@ def test_group_with_ten_members_saves_ten_roles():
     assert len(db.list_roles(a["id"])) == 10
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-06 (open): a template plan has 5-8 steps, so with 10 members some "
-                                       "members get no step (plans from a guideline are fine)")
 def test_group_with_ten_members_everyone_gets_work():
+    """BUG-06 (fixed): group hours scale with the members and every member gets at least one step."""
     big = make_user("bigboss")
     create(new_form(big, "Big group", days=30, group=True, mates=[f"p{i}" for i in range(9)]))
     a = db.list_assignments(big["id"])[0]

@@ -16,21 +16,21 @@ writing by any test (see section 9).
 |---|---|
 | System test cases in this report (tables in section 2) | 99 |
 | Extra ML, LLM and security checks (sections 4 and 5) | 29 |
-| Automated pytest tests (`pytest -q`) | 197 (195 passed, 2 expected failures for open bugs) |
+| Automated pytest tests (`pytest -q`) | 242 (all passed) |
 | System test cases passed first time | 93 |
-| Failed, then fixed and re-tested | 4 (BUG-01 to BUG-04) |
-| Failed and still open (documented) | 2 (BUG-05, BUG-06) |
-| Usability notes (not bugs) | 9 |
+| Failed, then fixed and re-tested | 6 (BUG-01 to BUG-06) |
+| Failed and still open | 0 |
+| Usability notes (not bugs) | 8 |
 
 Final pytest result (SQLite, with the ML dataset available):
 
 ```
 $ pytest -q
-195 passed, 2 xfailed in 54.02s
+242 passed in 60.73s
 ```
 
-Same suite on PostgreSQL 16.2: `193 passed, 2 skipped, 2 xfailed` (the 2 skipped tests migrate SQLite files and
-do not apply to Postgres). Without the ML dataset: `194 passed, 1 skipped, 2 xfailed`.
+Same suite on PostgreSQL 16.2: `239 passed, 3 skipped` (2 tests migrate SQLite files and do not apply to Postgres;
+the ML metric check is skipped when the dataset path is not set). Without the ML dataset: `241 passed, 1 skipped`.
 
 How to run: `pytest -q` in `smart-task-manager/`. Optional: `STM_DATASET=<path to student_performance_dataset.csv>`
 for the ML metric check, and `STM_TEST_DATABASE_URL=<postgres url>` to run everything on Postgres.
@@ -179,9 +179,9 @@ Screenshots: `tests/screenshots/01_sign_in.png` … `16_dashboard_mobile.png` (l
 | NEG-02 | New assignment | Deadline before start | Start +10 days, deadline +3 | "The assignment date must be before the deadline." | As expected | Pass |
 | NEG-03 | New assignment | Deadline today | Deadline = today | Refused until the start date is moved to yesterday; then all steps due today | As expected (see usability note U-1) | Pass |
 | NEG-04 | New assignment | 0 hours | Hours 0 | System estimates hours; steps 0.5–6 h | As expected | Pass |
-| NEG-05 | New assignment | 300 hours | Hours 300 | Total ≈ 300 h, every step ≤ 6 h | Work steps ≤ 6 h, but the **"Submit" step gets 15 h** | Open (BUG-05) |
+| NEG-05 | New assignment | 300 hours | Hours 300 | Total ≈ 300 h, every step ≤ 6 h | **"Submit" step got 15 h** → fixed: submit ≤ 2 h, its share goes to the work steps; total still 300 h | Fixed (BUG-05) |
 | NEG-06 | New assignment | Group with 1 member | Group on, no teammates | Saved with roles | As expected | Pass |
-| NEG-07 | New assignment | Group with 10 members | 9 teammates, template plan | 10 roles, everyone gets work | 10 roles saved, but **5 members get no step** | Open (BUG-06) |
+| NEG-07 | New assignment | Group with 10 members | 9 teammates, template plan | 10 roles, everyone gets work | **5 members got no step** → fixed: group hours scale with members (10 h → 50 h) and every member gets at least one step | Fixed (BUG-06) |
 | NEG-08 | Input | Chinese and emoji title | "数据库系统作业 🚀📚 期末报告" | Saved and shown correctly | As expected | Pass |
 | NEG-09 | Input | Very long title | 300 × "A" | Saved, pages still open | As expected | Pass |
 | NEG-10 | Input | SQL-like input | Titles `' OR 1=1 --`, `Robert'); DROP TABLE users;--`; comment `'; DELETE FROM subtasks; --`; username `' OR 1=1 --` | Stored as plain text; tables intact; the username is rejected by the rules | As expected | Pass |
@@ -207,7 +207,7 @@ Automated in: `test_negative.py`.
 | test_scheduler_workload.py | Dates within the window (18 combinations), buffer, order, parallel roles, dependencies, weekends; weekly load, peaks, suggestions | 10 (27 with parameters) | all passed |
 | test_sus_semester.py | SUS scoring and validation, grades; teaching week, 14-week default, resolve deadline | 7 (11) | all passed |
 | test_meetings_turnitin.py | Best slot, evenings, plan, auto-confirm, 24 h rule, auto-move, RSVP check, cooldown; Turnitin target, gate, override, range | 12 (15) | all passed |
-| test_templates.py | Templates, role assignment (also 7 roles with duplicate names), per-member steps, no split of submit / Turnitin, phases, marking scheme | 10 | all passed |
+| test_templates.py | Templates, role assignment (also 7 roles with duplicate names), per-member steps, no split of submit / Turnitin, phases, marking scheme; submission ≤ 2 h for every template (BUG-05); every member gets work for every template with 5–12 members (BUG-06) | 15 (54) | all passed |
 | test_accounts.py | Unique username (any case), unknown user, wrong / right password, later registration sees the group | 4 | all passed |
 | test_completion.py | Whole-team completion rule, chip, counts, History | 4 | all passed |
 | test_contribution.py | Matrix numbers, visibility, CSV / Word, weekly summary | 3 | all passed |
@@ -215,10 +215,10 @@ Automated in: `test_negative.py`.
 | test_ml_model.py | ML model (section 4) | 6 (12) | all passed |
 | test_llm.py | Mocked LLM (section 4) | 10 (14) | all passed |
 | test_e2e_ui.py | End-to-end UI flows, every page × 3 users | 21 (44) | all passed |
-| test_negative.py | Edge cases and permissions | 20 (30) | 28 passed, 2 xfail (BUG-05, BUG-06) |
+| test_negative.py | Edge cases and permissions | 20 (30) | all passed |
 | test_security.py | Section 5 | 9 | all passed |
 | test_database.py | Section 8 | 4 | all passed |
-| **Total** | | **197** | **195 passed, 2 xfailed** |
+| **Total** | | **242** | **242 passed** |
 
 (Numbers in brackets count each parameter set separately; the total counts them as pytest does.)
 
@@ -332,10 +332,8 @@ All pages stay under the common 2–3 s target, and growing the data from 59 to 
 | BUG-02 | A split step could be longer than the 6 h limit | AI plan with a 40 h step | 7 parts ≤ 6 h | Last part 7 h (rounding remainder put on the last part) | Low | **Fixed** | `core/templates.py` `split_long_steps`: whole half-hours shared out evenly (e.g. 40 h → 6, 6, 6, 5.5, 5.5, 5.5, 5.5) |
 | BUG-03 | History called an unfinished group assignment "Completed" | Member finishes their own steps, team does not → History | Not in History yet | Listed as "Completed on time" while My tasks shows it as active | Medium | **Fixed** | `views/history.py`: group work uses the whole-team rule (`team_progress`), same as My tasks and Dashboard; dates read safely |
 | BUG-04 | `schedule([])` crashed | Call the scheduler with no steps | Empty list | IndexError | Low (the app never calls it with an empty list) | **Fixed** | `core/scheduler.py`: return `[]` for an empty list |
-| BUG-05 | Submission step takes a share of the total hours | New assignment, 300 hours, General template | "Submit" ≈ 0.5–2 h | "Submit" 15 h (never split) | Low | **Open** | Suggestion: give the submit step a fixed 0.5–1 h and share the rest of the hours over the work steps |
-| BUG-06 | Large groups with a template plan leave members idle | Group of 10, template plan (no guideline) | Every member gets at least one step | 5 of 10 members get no step (template has 5–8 steps) | Medium | **Open** | Suggestion: scale the template's default hours with group size and split shared steps per member (as already done for guideline-based plans) |
-
-The two open bugs are kept as `xfail` tests in `tests/test_negative.py`, so they show up in every test run.
+| BUG-05 | Submission step takes a share of the total hours | New assignment, 300 hours, General template | "Submit" ≈ 0.5–2 h | "Submit" 15 h (never split) | Low | **Fixed** | `core/templates.py`: the submission step is at most 2 h (`MAX_SUBMIT_HOURS`) and its share is spread over the other steps, so the total is kept (300 h → Submit 2 h); a submission step from the AI is capped the same way |
+| BUG-06 | Large groups with a template plan leave members idle | Group of 10, template plan (no guideline) | Every member gets at least one step | 5 of 10 members get no step (template has 5–8 steps) | Medium | **Fixed** | `core/templates.py`: with no hours given, a group's estimate grows with its size (`group_hours`: 2 people = the individual estimate, each extra person +50%); after sharing out, a member with no step gets one moved from the busiest member, or the longest step is split in two (`give_everyone_work`); the leader submits from the start. Checked for every template with 5, 7, 10 and 12 members |
 
 ---
 
@@ -351,7 +349,6 @@ The two open bugs are kept as `xfail` tests in `tests/test_negative.py`, so they
 | U-6 | Flexibility / efficiency | The Team page is long: the activity list comes before meetings, so the RSVP buttons are far down | Move meetings above the activity list, or fold the activity list |
 | U-7 | Visibility of system status | Contribution matrix shows "On-time steps 0%" for the seeded demo because demo steps were ticked after their dates; real use is fine, but in a demo it looks wrong | Seed demo steps with completion dates on time |
 | U-8 | Error prevention (security) | The 30 s sign-in wait is per browser session; a new private window resets it | A per-username limit stored in the database |
-| U-9 | Consistency | The plan for a big group can leave members without work (BUG-06) with no hint on the review screen | Warn "3 members have no steps" before saving |
 
 ---
 
@@ -363,7 +360,7 @@ The two open bugs are kept as `xfail` tests in `tests/test_negative.py`, so they
 | Clicking buttons inside the notification bell | The bell is an `st.fragment`; AppTest replays a fragment click as a full rerun, which Streamlit does not allow for `st.rerun(scope="fragment")` — this does not happen in a real browser | The bell's content was checked in the page and the same backend call (`mark_all_read`) was tested |
 | Real-time collaboration by several people at once in browsers | Needs several real users / devices | Simulated with several accounts on one database (joins, RSVPs, reviews), and the duplicate-username race on SQLite and Postgres |
 | Turnitin itself | Turnitin has no student API (by design the student records the result) | The checkpoint, gate and override were tested |
-| Streamlit Community Cloud / hosted Postgres | Deployment not part of this test run | Local Postgres 16.2 ran the full suite (193 passed, 2 skipped, 2 xfailed) |
+| Streamlit Community Cloud / hosted Postgres | Deployment not part of this test run | Local Postgres 16.2 ran the full suite (239 passed, 3 skipped) |
 | Browsers other than Chrome; screen readers | Only headless Chrome was available | Desktop (1400 px) and phone (390 px) layouts checked by screenshot |
 | Real user usability test (SUS with students) | Needs participants; this was an expert check only | Nielsen heuristics (section 8); the SUS form and scoring were tested |
 | Byte-for-byte check that `data/app.db` never changed | The owner's own Streamlit server was running at the same time and wrote to `app.db` (steps ticked and notifications on 3 Dec 16:35–16:36) | Every test uses a temporary database; a guard checks that no test user ever appears in the real `app.db` (none did) |

@@ -315,7 +315,7 @@ def build_draft():
             subs, err = assign_roles(subs, roles), None
         else:
             used = tmpl
-            subs = assign_roles(infer_dependencies(order_by_phase(split_long_steps(build_from_template(used, hours or None)))),
+            subs = assign_roles(infer_dependencies(order_by_phase(split_long_steps(build_from_template(used, hours or None, len(roles))))),
                                 roles)
             source, err = "template", None
     # Turnitin checkpoint before the submission step (target from the guideline, else 20%)
