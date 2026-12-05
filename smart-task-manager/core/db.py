@@ -116,6 +116,17 @@ CREATE TABLE IF NOT EXISTS meeting_actions (
     due           TEXT,            -- ISO date
     step_id       INTEGER          -- the step it was turned into (no FK: the step may be split later)
 );
+CREATE TABLE IF NOT EXISTS turnitin_checks (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    assignment_id INTEGER NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
+    subtask_id    INTEGER,         -- the "Run the Turnitin check" step it belongs to
+    user_id       INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    similarity    REAL NOT NULL,   -- similarity index %
+    ai_percent    REAL,            -- optional AI-writing %
+    note          TEXT,
+    checked_on    TEXT NOT NULL,   -- ISO date the check was run
+    created_at    TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS app_meta (
     key           TEXT PRIMARY KEY,  -- one-off data migrations that have run
     value         TEXT
@@ -245,15 +256,58 @@ def init_db():
         for name, kind in (("semester_start", "TEXT"), ("semester_weeks", "INTEGER"),
                            ("deadline_source", "TEXT"),     # stated / teaching_week / default / manual
                            ("join_code", "TEXT"),           # 6 characters, group work only
-                           ("reviewer", "TEXT")):           # username who reviews steps (NULL = the leader)
+                           ("reviewer", "TEXT"),            # username who reviews steps (NULL = the leader)
+                           ("auto_meetings", "INTEGER DEFAULT 1"),   # plan / confirm / move meetings automatically
+                           ("meeting_minutes", "INTEGER DEFAULT 60"),
+                           ("meeting_link", "TEXT"),        # default place / online link for meetings
+                           ("turnitin_url", "TEXT"),        # the module's own Turnitin submission link
+                           ("turnitin_target", "REAL"),     # max similarity % (from the brief, else 20)
+                           ("turnitin_override", "TEXT")):  # leader's reason to submit without a good result
             if name not in cols:
                 con.execute(f"ALTER TABLE assignments ADD COLUMN {name} {kind}")
         cols = _columns(con, "subtasks")
         for name in ("depends_on",                         # comma-separated ids of steps that must be Done first
-                     "blocked_reason", "updated_at"):
+                     "blocked_reason", "updated_at",
+                     "kind"):                              # 'turnitin' (checkpoint) / 'submit' (final submission)
             if name not in cols:
                 con.execute(f"ALTER TABLE subtasks ADD COLUMN {name} TEXT")
     _run_once("prune_same_phase_dependencies_v1", _prune_chain_dependencies)
+    _run_once("enforce_dependency_dates_v2", _enforce_all_dependencies)
+    _run_once("remove_unneeded_turnitin_v1", _remove_unneeded_turnitin)
+
+
+def _remove_unneeded_turnitin():
+    """One-off: exam / test revision and talk-only presentations should not have a Turnitin checkpoint.
+    Removed from existing assignments of those kinds unless a result was already recorded."""
+    from core.templates import match_template
+    from core.turnitin import checkpoint_applies
+    with connect() as con:
+        rows = [dict(r) for r in con.execute(
+            "SELECT DISTINCT a.id, a.title, a.description FROM assignments a JOIN subtasks s ON s.assignment_id = a.id "
+            "WHERE s.kind = 'turnitin'").fetchall()]
+    for a in rows:
+        text = a["description"] or ""
+        if checkpoint_applies(a["title"], text, match_template(f"{a['title']} {text}")):
+            continue
+        with connect() as con:
+            if con.execute("SELECT 1 FROM turnitin_checks WHERE assignment_id=?", (a["id"],)).fetchone():
+                continue                                    # a result was recorded: keep it
+            ids = [r["id"] for r in con.execute("SELECT id FROM subtasks WHERE assignment_id=? AND kind='turnitin'",
+                                                (a["id"],)).fetchall()]
+            for row in con.execute("SELECT id, depends_on FROM subtasks WHERE assignment_id=? AND depends_on IS NOT NULL",
+                                   (a["id"],)).fetchall():
+                keep = [x for x in str(row["depends_on"]).split(",") if x and int(x) not in ids]
+                con.execute("UPDATE subtasks SET depends_on=? WHERE id=?", (",".join(keep) or None, row["id"]))
+            con.execute("DELETE FROM subtasks WHERE assignment_id=? AND kind='turnitin'", (a["id"],))
+            con.execute("UPDATE subtasks SET kind=NULL WHERE assignment_id=? AND kind='submit'", (a["id"],))
+
+
+def _enforce_all_dependencies():
+    """One-off: fix saved plans where a step is due before a step it depends on (older edits / break-downs)."""
+    with connect() as con:
+        ids = [r["id"] for r in con.execute("SELECT id FROM assignments").fetchall()]
+    for aid in ids:
+        enforce_dependencies(aid)
 
 
 def _run_once(key: str, fn):
@@ -306,16 +360,69 @@ def check_password(user: dict, password: str) -> bool:
 
 def get_user_by_name(username: str) -> dict | None:
     with connect() as con:
-        row = con.execute("SELECT * FROM users WHERE username = ?", (username.strip().lower(),)).fetchone()
+        row = con.execute("SELECT * FROM users WHERE username = ?", (normalise_username(username),)).fetchone()
     return dict(row) if row else None
 
 
+class UsernameTaken(ValueError):
+    """Raised when a username is already registered (also when two people register it at the same moment)."""
+
+
+USERNAME_RULE = re.compile(r"[a-z0-9._-]{3,30}")
+MIN_PASSWORD = 8
+
+
+def normalise_username(username: str) -> str:
+    return (username or "").strip().lower()
+
+
+def username_problem(username: str) -> str | None:
+    """Why this username can't be registered (None = fine). Does not check whether it is taken."""
+    if not USERNAME_RULE.fullmatch(normalise_username(username)):
+        return "Use 3–30 characters: letters a–z, numbers, dots, dashes or underscores."
+    return None
+
+
+def username_taken(username: str) -> bool:
+    return get_user_by_name(username) is not None
+
+
+def _is_unique_violation(e: Exception) -> bool:
+    if isinstance(e, sqlite3.IntegrityError):
+        return True
+    try:
+        from psycopg import errors
+        return isinstance(e, errors.UniqueViolation)
+    except ImportError:
+        return False
+
+
 def create_user(username: str, password: str | None = None) -> dict:
-    with connect() as con:
-        con.execute("INSERT INTO users (username, created_at, password_hash) VALUES (?, ?, ?)",
-                    (username.strip().lower(), clock.now().isoformat(timespec="seconds"),
-                     _hash_password(password) if password else None))
-    return get_user_by_name(username)
+    """Insert a user. The UNIQUE constraint on users.username is the real check, so two people registering the
+    same name at once can't both succeed: the second gets UsernameTaken."""
+    name = normalise_username(username)
+    try:
+        with connect() as con:
+            con.execute("INSERT INTO users (username, created_at, password_hash) VALUES (?, ?, ?)",
+                        (name, clock.now().isoformat(timespec="seconds"),
+                         _hash_password(password) if password else None))
+    except Exception as e:
+        if _is_unique_violation(e):
+            raise UsernameTaken(f"The username '{name}' is taken.") from None
+        raise
+    return get_user_by_name(name)
+
+
+def register_user(username: str, password: str) -> dict:
+    """Create account from the sign-up form: checks the rules, then inserts (UsernameTaken if it exists)."""
+    problem = username_problem(username)
+    if problem:
+        raise ValueError(problem)
+    if len(password or "") < MIN_PASSWORD:
+        raise ValueError(f"The password needs at least {MIN_PASSWORD} characters.")
+    if username_taken(username):
+        raise UsernameTaken("This username is taken — try another.")
+    return create_user(username, password)
 
 
 def set_password(user_id: int, password: str):
@@ -323,8 +430,9 @@ def set_password(user_id: int, password: str):
         con.execute("UPDATE users SET password_hash=? WHERE id=?", (_hash_password(password), user_id))
 
 
-def get_or_create_user(username: str) -> dict:
-    return get_user_by_name(username) or create_user(username)
+def get_or_create_user(username: str, password: str | None = None) -> dict:
+    """Scripts and tests only (never the sign-in page)."""
+    return get_user_by_name(username) or create_user(username, password)
 
 
 def set_semester(user_id: int, start: date | None, weeks: int):
@@ -374,7 +482,7 @@ def _member(name) -> str:
 
 def create_assignment(user_id, title, description, module, deadline: date, is_group, source,
                       subtasks: list[dict], roles: list[dict] | None = None, start_date: date | None = None,
-                      deadline_source: str | None = None) -> int:
+                      deadline_source: str | None = None, turnitin_target: float | None = None) -> int:
     """The creator's semester (start + weeks) is copied onto the assignment, so teammates from another intake
     see the same teaching weeks for it."""
     with connect() as con:
@@ -389,14 +497,16 @@ def create_assignment(user_id, title, description, module, deadline: date, is_gr
         aid = cur.lastrowid
         if is_group:
             con.execute("UPDATE assignments SET join_code=? WHERE id=?", (_new_join_code(con), aid))
+        if turnitin_target:
+            con.execute("UPDATE assignments SET turnitin_target=? WHERE id=?", (float(turnitin_target), aid))
         ids = []
         for i, s in enumerate(subtasks, start=1):
             ids.append(con.execute(
                 "INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, role, phase, "
-                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "updated_at, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (aid, i, s["title"], s.get("description", ""), float(s["est_hours"]),
                  s["planned_due"].isoformat() if isinstance(s["planned_due"], date) else s["planned_due"],
-                 s.get("role"), s.get("phase"), clock.now().isoformat(timespec="seconds"))).lastrowid)
+                 s.get("role"), s.get("phase"), clock.now().isoformat(timespec="seconds"), s.get("kind"))).lastrowid)
         _save_dependencies(con, subtasks, ids)
         for r in roles or []:
             con.execute("INSERT INTO roles (assignment_id, name, member) VALUES (?, ?, ?)",
@@ -467,6 +577,84 @@ def set_subtask_status(subtask_id: int, done: bool):
 def update_subtask_due(subtask_id: int, new_due: date):
     with connect() as con:
         con.execute("UPDATE subtasks SET planned_due=? WHERE id=?", (new_due.isoformat(), subtask_id))
+        row = con.execute("SELECT assignment_id FROM subtasks WHERE id=?", (subtask_id,)).fetchone()
+    if row:
+        enforce_dependencies(row["assignment_id"])
+
+
+def _dates(assignment_id: int) -> dict:
+    return {s["id"]: s["planned_due"] for s in list_subtasks(assignment_id) if s["status"] != "done"}
+
+
+def _work_window(assignment_id: int) -> tuple[date, date]:
+    from core.scheduler import work_end
+    with connect() as con:
+        a = dict(con.execute("SELECT deadline, start_date, created_at FROM assignments WHERE id=?",
+                             (assignment_id,)).fetchone())
+    start = max(date.fromisoformat((a["start_date"] or a["created_at"])[:10]), clock.today())
+    return start, work_end(start, date.fromisoformat(a["deadline"]))
+
+
+def enforce_dependencies(assignment_id: int) -> str:
+    """After any date change: every unfinished step is due after the steps it depends on (and not after the end
+    of the work window). Returns a summary such as '2 steps moved, latest now Fri 15 Jan' ('' if none moved)."""
+    from core.scheduler import moved_summary, respect_dependencies
+    steps = list_subtasks(assignment_id)
+    before = _dates(assignment_id)
+    fixed = respect_dependencies(steps, _work_window(assignment_id)[1])
+    with connect() as con:
+        for old, new in zip(steps, fixed):
+            if str(new["planned_due"]) != old["planned_due"]:
+                con.execute("UPDATE subtasks SET planned_due=? WHERE id=?", (str(new["planned_due"]), old["id"]))
+    return moved_summary(before, _dates(assignment_id))
+
+
+def reschedule_open_steps(assignment_id: int) -> str:
+    """Spread the unfinished steps again between today (or the start) and the deadline, dependency-aware.
+    Used when the deadline, the hours or the dependencies change. Returns what moved."""
+    from core.scheduler import moved_summary, schedule
+    before = _dates(assignment_id)
+    with connect() as con:
+        a = dict(con.execute("SELECT deadline FROM assignments WHERE id=?", (assignment_id,)).fetchone())
+    todo = [s for s in list_subtasks(assignment_id) if s["status"] != "done"]
+    if todo:
+        start = _work_window(assignment_id)[0]
+        planned = schedule(todo, date.fromisoformat(a["deadline"]), start=start)
+        with connect() as con:
+            for s in planned:
+                con.execute("UPDATE subtasks SET planned_due=? WHERE id=?", (str(s["planned_due"]), s["id"]))
+    enforce_dependencies(assignment_id)
+    return moved_summary(before, _dates(assignment_id))
+
+
+def update_details(assignment_id: int, title: str, module: str, start_date: date, deadline: date,
+                   deadline_source: str | None = None, turnitin_url: str | None = None):
+    with connect() as con:
+        con.execute("UPDATE assignments SET title=?, module=?, start_date=?, deadline=?, "
+                    "deadline_source=COALESCE(?, deadline_source) WHERE id=?",
+                    (title, module, start_date.isoformat(), deadline.isoformat(), deadline_source, assignment_id))
+        if turnitin_url is not None:
+            con.execute("UPDATE assignments SET turnitin_url=? WHERE id=?", (turnitin_url.strip() or None,
+                                                                              assignment_id))
+
+
+def update_step(step_id: int, title: str, description: str, role: str | None, est_hours: float, due: date,
+                depends_on: list[int]):
+    with connect() as con:
+        con.execute("UPDATE subtasks SET title=?, description=?, role=?, est_hours=?, planned_due=?, depends_on=?, "
+                    "updated_at=? WHERE id=?",
+                    (title, description, role, float(est_hours), due.isoformat(),
+                     ",".join(map(str, depends_on)) or None, clock.now().isoformat(timespec="seconds"), step_id))
+
+
+def rename_role_in_steps(assignment_id: int, old: str, new: str):
+    with connect() as con:
+        con.execute("UPDATE subtasks SET role=? WHERE assignment_id=? AND role=?", (new, assignment_id, old))
+
+
+def set_dependencies(step_id: int, depends_on: list[int]):
+    with connect() as con:
+        con.execute("UPDATE subtasks SET depends_on=? WHERE id=?", (",".join(map(str, depends_on)) or None, step_id))
 
 
 def update_assignment(assignment_id: int, title: str, module: str, deadline: date, subtasks: list[dict],
@@ -499,10 +687,10 @@ def update_assignment(assignment_id: int, title: str, module: str, deadline: dat
             else:
                 ids[-1] = con.execute(
                     "INSERT INTO subtasks (assignment_id, seq, title, description, est_hours, planned_due, "
-                    "status, completed_at, role, phase) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "status, completed_at, role, phase, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (assignment_id, i, s["title"], s.get("description") or "", float(s["est_hours"]), due,
                      status, clock.today().isoformat() if status == "done" else None, s.get("role"),
-                     s.get("phase"))).lastrowid
+                     s.get("phase"), s.get("kind"))).lastrowid
         if any("after" in s for s in subtasks):
             _save_dependencies(con, subtasks, ids)
 
@@ -542,6 +730,7 @@ def replace_subtask(subtask_id: int, parts: list[dict]):
                 ids = [str(new_ids[-1]) if x == str(subtask_id) else x for x in ids]
                 con.execute("UPDATE subtasks SET depends_on=? WHERE id=?", (",".join(ids), row["id"]))
         con.execute("DELETE FROM subtasks WHERE id=?", (subtask_id,))
+    enforce_dependencies(old["assignment_id"])
 
 
 JOIN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"         # no 0/O or 1/I, easy to read out loud
@@ -552,6 +741,12 @@ def _new_join_code(con) -> str:
         code = "".join(secrets.choice(JOIN_ALPHABET) for _ in range(6))
         if not con.execute("SELECT 1 FROM assignments WHERE join_code=?", (code,)).fetchone():
             return code
+
+
+def set_meeting_settings(assignment_id: int, auto: bool, minutes: int, link: str):
+    with connect() as con:
+        con.execute("UPDATE assignments SET auto_meetings=?, meeting_minutes=?, meeting_link=? WHERE id=?",
+                    (int(bool(auto)), int(minutes), (link or "").strip() or None, assignment_id))
 
 
 def ensure_join_code(assignment_id: int) -> str:

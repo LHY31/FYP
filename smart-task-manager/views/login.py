@@ -1,9 +1,9 @@
-import re
+import time
 
 import streamlit as st
 
 from core import db
-from core.ui import colors, html, icon, is_dark
+from core.ui import colors, esc, html, icon, is_dark
 
 c = colors()
 # subtle light gradient behind the sign-in page only
@@ -39,38 +39,109 @@ with left:
                    f"<div><div style='font-weight:650'>{t}</div><div class='stm-muted' style='font-size:0.88rem'>"
                    f"{d}</div></div></div>" for ic, t, d in FEATURES))
 
+MAX_TRIES, WAIT_S = 5, 30
+
+
+def _locked() -> int:
+    """Seconds left before another sign-in try is allowed (after 5 failed tries in this session)."""
+    until = st.session_state.get("login_wait_until")
+    left = int((until - time.time()) + 0.999) if until else 0
+    return max(left, 0)
+
+
+def _failed(msg: str):
+    st.session_state["login_fails"] = st.session_state.get("login_fails", 0) + 1
+    if st.session_state["login_fails"] >= MAX_TRIES:
+        st.session_state["login_fails"] = 0
+        st.session_state["login_wait_until"] = time.time() + WAIT_S
+        msg += f" Too many tries — wait {WAIT_S} seconds before trying again."
+    st.error(msg)
+
+
+def _enter(user: dict, new: bool = False):
+    st.session_state.pop("login_fails", None)
+    st.session_state.pop("set_pw_for", None)
+    st.session_state["user_id"] = user["id"]
+    if new:
+        st.session_state["go_onboarding"] = True
+    st.rerun()
+
+
 with right.container(border=True):
-    html("<div style='font-weight:700;font-size:1.2rem;margin-top:4px'>Sign in</div>"
-         "<div class='stm-muted' style='margin-bottom:6px'>New here? Just pick a username to create your account.</div>")
-    with st.form("login", border=False):
-        username = st.text_input("Username", placeholder="e.g. hongyu")
-        password = st.text_input("Password (optional)", type="password",
-                                 help="New user: choose a password to protect your tasks, or leave it empty. "
-                                      "Existing user: enter your password if you set one.")
-        st.caption("Your username keeps your tasks separate. Set a password so nobody else can open them.")
-        if st.form_submit_button("Continue", icon=":material/arrow_forward:", type="primary",
-                                 width="stretch"):
-            name = username.strip()
-            if len(name) < 2:
-                st.error("Please enter at least 2 characters.")
-            elif password and len(password) < 4:
-                st.error("The password needs at least 4 characters.")
+    pending = st.session_state.get("set_pw_for")          # old account without a password: set one first
+    if pending:
+        old = db.get_user(pending)
+        html("<div style='font-weight:700;font-size:1.2rem;margin-top:4px'>Set a password to secure your account</div>"
+             f"<div class='stm-muted' style='margin-bottom:6px'>The account <b>{esc(old['username'])}</b> has no "
+             "password yet. Choose one now — you will need it next time you sign in.</div>")
+        with st.form("set_pw", border=False):
+            pw = st.text_input("New password", type="password", help=f"At least {db.MIN_PASSWORD} characters.")
+            again = st.text_input("Confirm password", type="password")
+            go = st.form_submit_button("Save and continue", icon=":material/lock:", type="primary", width="stretch")
+        if st.button("Back to sign in", type="tertiary", icon=":material/arrow_back:"):
+            st.session_state.pop("set_pw_for", None)
+            st.rerun()
+        if go:
+            if len(pw) < db.MIN_PASSWORD:
+                st.error(f"The password needs at least {db.MIN_PASSWORD} characters.")
+            elif pw != again:
+                st.error("The two passwords are different.")
             else:
-                user = db.get_user_by_name(name)
-                if user is None and not re.fullmatch(r"[a-z0-9._-]{2,30}", name.lower()):
-                    st.error("Usernames can use letters, numbers, dots, dashes and underscores (2–30 characters).")
-                    st.stop()
+                db.set_password(old["id"], pw)
+                st.session_state["flash"] = "Password saved — your account is secured."
+                _enter(db.get_user(old["id"]))
+        st.stop()
+
+    sign_in, create = st.tabs(["Sign in", "Create account"])
+    with sign_in:
+        with st.form("login", border=False):
+            username = st.text_input("Username", placeholder="e.g. hongyu", key="li_user")
+            password = st.text_input("Password", type="password", key="li_pw")
+            go = st.form_submit_button("Sign in", icon=":material/arrow_forward:", type="primary", width="stretch")
+        st.caption("New here? Open the **Create account** tab.")
+        if go:
+            wait = _locked()
+            if wait:
+                st.error(f"Too many failed tries — wait {wait} seconds before trying again.")
+            elif not username.strip() or not password:
+                st.error("Enter your username and password.")
+            else:
+                user = db.get_user_by_name(username)
                 if user is None:
-                    user = db.create_user(name, password or None)
-                elif user.get("password_hash"):
-                    if not db.check_password(user, password):
-                        st.error("Wrong password for this username.")
-                        st.stop()
-                elif password:
-                    # An account without a password can't be given one from the sign-in form: otherwise anyone who
-                    # knows the username could set a password and lock the real owner out. The owner sets it in
-                    # My profile, after signing in.
-                    st.session_state["flash"] = ("This account has no password yet, so the password you typed was "
-                                                 "not saved. Set one in My profile → Password.")
-                st.session_state["user_id"] = user["id"]
-                st.rerun()
+                    _failed("No account with this username. Create one in the Create account tab.")
+                elif not user.get("password_hash"):
+                    st.session_state["set_pw_for"] = user["id"]
+                    st.rerun()
+                elif not db.check_password(user, password):
+                    _failed("Wrong password.")
+                else:
+                    _enter(user)
+
+    with create:
+        with st.form("register", border=False):
+            new_name = st.text_input("Username", placeholder="e.g. hongyu", key="rg_user",
+                                     help="3–30 characters: a–z, 0–9, dots, dashes, underscores. "
+                                          "Your group leader adds you to a group with this username.")
+            name_slot = st.empty()
+            new_pw = st.text_input("Password", type="password", key="rg_pw",
+                                   help=f"At least {db.MIN_PASSWORD} characters.")
+            new_again = st.text_input("Confirm password", type="password", key="rg_pw2")
+            made = st.form_submit_button("Create account", icon=":material/person_add:", type="primary",
+                                         width="stretch")
+        if made:
+            problem = db.username_problem(new_name)
+            if problem:
+                name_slot.error(problem)
+            elif db.username_taken(new_name):
+                name_slot.error("This username is taken — try another.")
+            elif len(new_pw) < db.MIN_PASSWORD:
+                st.error(f"The password needs at least {db.MIN_PASSWORD} characters.")
+            elif new_pw != new_again:
+                st.error("The two passwords are different.")
+            else:
+                try:
+                    _enter(db.register_user(new_name, new_pw), new=True)
+                except db.UsernameTaken:                       # someone registered it a moment ago
+                    name_slot.error("This username is taken — try another.")
+                except ValueError as e:
+                    st.error(str(e))

@@ -4,7 +4,7 @@ from pathlib import Path
 import streamlit as st
 
 from core import clock, collab, db, meetings
-from core.ui import esc, due_label, MODULE_PALETTE, colors, current_user, is_dark, mode, risk_color
+from core.ui import esc, team_progress, due_label, MODULE_PALETTE, colors, current_user, is_dark, mode, risk_color
 
 ASSETS = Path(__file__).parent / "assets"
 st.set_page_config(page_title="Smart Task Manager", page_icon=str(ASSETS / "icon.svg"), layout="wide")
@@ -45,6 +45,10 @@ h1, h2, h3, h4 {{letter-spacing: -0.015em;}}
 .stm-phase .stm-muted {{text-transform:none; letter-spacing:0; font-weight:500;}}
 [class*="st-key-split_"] button {{min-height:0; height:28px; padding:0 6px;}}
 /* My tasks: one line per step — status icon + title (button), owner avatar, due chip; nothing wraps */
+/* meetings: tentative = dashed, confirmed = solid */
+[class*="st-key-mtg_tentative_"] [data-testid="stExpander"] details {{border-style:dashed !important;
+                                  border-color:{c['primary']}88 !important;}}
+[class*="st-key-mtg_confirmed_"] [data-testid="stExpander"] details {{border-color:{c['primary']} !important;}}
 [class*="st-key-row_"] {{flex-wrap:nowrap !important; gap:6px !important; min-height:32px;}}
 [class*="st-key-row_"] > div {{min-width:0;}}
 [class*="st-key-row_"] > div:first-child {{flex:1 1 auto;}}
@@ -133,7 +137,15 @@ def join_dialog(prefill: str = ""):
     if st.button("Join", type="primary", icon=":material/group_add:", width="stretch"):
         try:
             collab.join(code, role, user)
-            st.session_state["flash"] = f"You joined “{a['title']}” as {role}. Your steps are in My tasks."
+            subs = db.list_subtasks(a["id"])
+            mine_open = [s for s in subs if s.get("role") == role and s["status"] != "done"]
+            team = team_progress(subs)
+            if not mine_open and not team["complete"]:
+                st.session_state["flash"] = (f"You joined “{a['title']}” as {role} — your part is already done; the "
+                                             f"team still has {team['left']} step{'s' if team['left'] != 1 else ''} "
+                                             "left. It stays in My tasks under Group work.")
+            else:
+                st.session_state["flash"] = f"You joined “{a['title']}” as {role}. Your steps are in My tasks."
             st.rerun()
         except ValueError as e:
             st.error(str(e))
@@ -182,6 +194,8 @@ else:
                st.Page("views/feedback.py", title="Feedback", icon=":material/rate_review:")],
     }
     pg = st.navigation(pages)
+    if st.session_state.pop("go_onboarding", False):      # a new account starts with the profile questions
+        st.switch_page("views/onboarding.py")
     # meeting triggers once per page load (at most once a minute): phase finished, work stuck, deadline close
     last = st.session_state.get("meeting_check")
     if not last or (clock.now() - last).total_seconds() > 60:

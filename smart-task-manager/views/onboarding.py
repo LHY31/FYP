@@ -128,17 +128,17 @@ with st.container(border=True):
 # ---------------- password (the only place an existing account can get or change one) ----------------
 st.write("")
 has_pw = bool(user.get("password_hash"))
-with st.expander("Password" + (" — set" if has_pw else " — not set: anyone who knows your username can open your "
-                                                       "tasks"), icon=":material/lock:", expanded=not has_pw):
+with st.expander("Change password" if has_pw else "Password — not set: set one to secure your account",
+                 icon=":material/lock:", expanded=not has_pw):
     with st.form("password", border=False):
         current = st.text_input("Current password", type="password") if has_pw else ""
-        new_pw = st.text_input("New password", type="password", help="At least 4 characters.")
-        again = st.text_input("Repeat the new password", type="password")
+        new_pw = st.text_input("New password", type="password", help=f"At least {db.MIN_PASSWORD} characters.")
+        again = st.text_input("Confirm the new password", type="password")
         if st.form_submit_button("Change password" if has_pw else "Set password", icon=":material/key:"):
             if has_pw and not db.check_password(user, current):
                 st.error("The current password is wrong.")
-            elif len(new_pw) < 4:
-                st.error("The new password needs at least 4 characters.")
+            elif len(new_pw) < db.MIN_PASSWORD:
+                st.error(f"The new password needs at least {db.MIN_PASSWORD} characters.")
             elif new_pw != again:
                 st.error("The two new passwords are different.")
             else:

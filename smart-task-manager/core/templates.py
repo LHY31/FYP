@@ -189,7 +189,9 @@ def find_marking_components(text: str) -> list[dict]:
     """Find marking components such as 'Literature review (15 marks)', 'Implementation 25%' or
     'Evaluation - 20 marks'. Returns [{name, marks}] in document order, or [] unless 2-15 are found."""
     found, seen = [], set()
-    for raw in (text or "").splitlines():
+    lines = [sent for raw in (text or "").splitlines()           # one sentence at a time, so a scheme inside
+             for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z])", raw)]   # a longer paragraph is still found
+    for raw in lines:
         for part in re.split(r"[;,](?![^()]*\))", raw):          # 'Report 40%, System 40%' -> two parts
             part = part.strip()
             if not part or len(part) > 120 or _IGNORE.search(part):
@@ -265,11 +267,51 @@ def build_from_rubric(components: list[dict], total_hours: float) -> list[dict]:
         steps.append({"title": f"Complete: {c['name']}"[:120],
                       "description": f"Worth {c['marks']:g} marks ({share:.0%} of the grade)."
                                      + (f" Covers: {'; '.join(c['parts'])}." if c.get("parts") else ""),
-                      "est_hours": h(total_hours * 0.85 * share)})
-    steps.append({"title": "Review against the rubric, format and submit",
-                  "description": "Tick off every rubric item, fix formatting and references, then submit.",
-                  "est_hours": h(total_hours * 0.10)})
+                      "est_hours": h(total_hours * 0.85 * share), "parts": list(c.get("parts") or []),
+                      "component": c["name"], "marks": c["marks"]})
+    steps.append({"title": "Review against the rubric and format",
+                  "description": "Tick off every rubric item, fix formatting and references.",
+                  "est_hours": h(total_hours * 0.10 - 0.5)})
+    steps.append({"title": "Submit the assignment", "description": "Upload the final files before the deadline.",
+                  "est_hours": 0.5, "kind": "submit"})
     return steps
+
+
+def query_count(text: str, n_members: int = 0) -> int:
+    """How many SQL queries the brief asks for: 'each member must write 3 SQL queries' x members, else the
+    largest 'N queries' number mentioned."""
+    each = re.search(r"(?i)each\s+(?:group\s+)?(?:member|student)[^.]{0,80}?(\d{1,2})\s+(?:sql\s+)?quer", text or "")
+    if each and n_members:
+        return int(each.group(1)) * n_members
+    nums = [int(x) for x in re.findall(r"(?i)(\d{1,2})\s+(?:sql\s+)?quer(?:y|ies)", text or "")]
+    return max(nums, default=0)
+
+
+def per_member_rubric(steps: list[dict], roles: list[str], text: str) -> list[dict]:
+    """Rubric plan + 'each member must <X>': X becomes one step per member (e.g. 'Team Member 3: Design and write
+    3 SQL queries and explain them') instead of one shared component split evenly. The matching component's hours
+    are shared between those steps."""
+    if not roles or len(roles) < 2:
+        return steps
+    out = list(steps)
+    for clause in find_each_member_tasks(text):
+        keys = _keywords(clause)
+        comp = next((x for x in out if x.get("component") and keys & _keywords(x["component"])), None)
+        hours = (float(comp["est_hours"]) / len(roles)) if comp else _task_hours(clause)
+        title = clause[0].upper() + clause[1:]
+        phase = guess_phase(comp["title"]) if comp else guess_phase(clause)
+        per = [{"title": f"{_short_role(r)}: {title}"[:120], "role": r, "phase": phase,
+                "description": f"Required from every member (brief: \"each member must {clause}\")."
+                               + (f" Part of {comp['component']}." if comp else ""),
+                "est_hours": float(min(MAX_STEP_HOURS, max(1.0, round(hours * 2) / 2)))} for r in roles]
+        if comp:
+            i = out.index(comp)
+            out[i:i + 1] = per
+        else:
+            i = next((k for k, x in enumerate(out) if x.get("kind") == "submit" or "Review against" in x["title"]),
+                     len(out))
+            out[i:i] = per
+    return out
 
 
 # ---------------- phases, step size, per-member plans ----------------
@@ -320,22 +362,73 @@ def _half(x: float) -> float:
     return max(0.5, round(x * 2) / 2)
 
 
+_NO_SPLIT = re.compile(r"(?i)\bsubmi(t|ssion)\b|turnitin")
+_ACTIVITY = re.compile(r"(?i)\b(draft|revise|research|read|collect|revis|practi[cs]e|past[- ]year|rehears|review|"
+                       r"check|format|proofread)")
+
+
+def _chunks(items: list, n: int) -> list[list]:
+    """Split a list into n nearly equal, ordered chunks."""
+    k, r = divmod(len(items), n)
+    out, i = [], 0
+    for j in range(n):
+        size = k + (1 if j < r else 0)
+        out.append(items[i:i + size])
+        i += size
+    return out
+
+
+def part_names(step: dict, n: int) -> list[str]:
+    """Names for the n parts of a long step that say what each part is:
+    queries with a known count -> 'SQL queries 1–3', 'SQL queries 4–6'; listed sub-items -> 'Design: ER Model,
+    Constraints'; a component -> 'X: first draft / review and revise / finalise'; one activity (draft, research…)
+    -> 'X — first half / second half'."""
+    title = step["title"]
+    comp = re.sub(r"(?i)^complete( together)?:\s*", "", title).strip()
+    units = int(step.get("units") or 0)
+    if units >= n and re.search(r"(?i)quer(y|ies)", title):
+        bounds = []
+        for c in _chunks(list(range(1, units + 1)), n):
+            bounds.append(f"{c[0]}–{c[-1]}" if len(c) > 1 else f"{c[0]}")
+        label = re.sub(r"(?i)\s*\(?\d+\s*(sql\s*)?quer(y|ies)\)?", "", comp).strip(" :-") or "SQL queries"
+        label = label if re.search(r"(?i)quer", label) else "SQL queries"
+        return [f"{label} {b}" for b in bounds]
+    subs = [x for x in step.get("parts") or [] if x]
+    if len(subs) >= n:
+        return [f"{comp}: {', '.join(c)}" for c in _chunks(subs, n)]
+    if _ACTIVITY.search(title):
+        names = {2: ["first half", "second half"], 3: ["first third", "middle third", "last third"]}
+        return [f"{comp} — {x}" for x in names.get(n, [f"batch {k} of {n}" for k in range(1, n + 1)])]
+    stages = {2: ["first draft", "review and finalise"], 3: ["first draft", "review and revise", "finalise"]}
+    names = stages.get(n) or [f"first draft ({k} of {n - 2})" for k in range(1, n - 1)] + ["review and revise",
+                                                                                            "finalise"]
+    return [f"{comp}: {x}" for x in names]
+
+
 def split_long_steps(steps: list[dict], max_hours: float = MAX_STEP_HOURS) -> list[dict]:
-    """Steps longer than max_hours become 'Title (part 1 of 2)', ... with the hours shared out.
-    Every part waits for what the step waited for (parts are not chained), and steps that waited for the long
-    step now wait for all of its parts."""
+    """Steps longer than max_hours are split into parts named after what they contain (see part_names), with the
+    hours shared out. The submission step and the Turnitin check are never split. Every part waits for what the
+    step waited for (parts are not chained); steps that waited for the long step now wait for all its parts."""
     out, mapping = [], {}
     for s in steps:
         h = float(s["est_hours"])
-        if h <= max_hours:
+        if h <= max_hours or s.get("kind") in ("submit", "turnitin") or _NO_SPLIT.search(s["title"]):
             out.append(s)
             continue
         n = int(-(-h // max_hours))
-        parts = [_half(h / n)] * n
-        parts[-1] = max(0.5, round((h - sum(parts[:-1])) * 2) / 2)
-        titles = [f"{s['title']} (part {k} of {n})"[:120] for k in range(1, n + 1)]
-        for k, ph in enumerate(parts):            # parts can run in parallel: no chain between them
-            out.append({**s, "title": titles[k], "est_hours": ph, "after": list(s.get("after") or [])})
+        # whole half-hours, spread evenly (the remainder is shared out, so no part is longer than max_hours)
+        halves = max(n, round(h * 2))
+        parts = [(halves // n + (1 if k < halves % n else 0)) / 2 for k in range(n)]
+        titles = [t[:120] for t in part_names(s, n)]
+        stages = [k for k, t in enumerate(titles) if t.endswith(("review and revise", "review and finalise", "finalise"))]
+        drafts = [t for k, t in enumerate(titles) if k not in stages]
+        for k, ph in enumerate(parts):
+            if k in stages:                       # draft -> review -> finalise is a real sequence
+                prev = titles[k - 1] if titles[k - 1] not in drafts else None
+                after = [prev] if prev else drafts
+            else:                                 # query ranges / sub-items / halves can run in parallel
+                after = list(s.get("after") or [])
+            out.append({**s, "title": titles[k], "est_hours": ph, "after": after})
         mapping[s["title"]] = titles              # whoever waited for the long step waits for all its parts
     return remap_after(out, mapping) if mapping else out
 
@@ -376,14 +469,28 @@ _DEP_RULES = [
     (r"outline|plan the (report|essay|structure)", r"\b(select|choose|decide on|pick)\b|research|literature"),
     (r"write (the )?(first )?draft|write (the )?(report|essay|sections)", r"outline|research|literature|plan the"),
     (r"revise|proofread|improve the draft", r"draft"),
+    (r":\s*finali[sz]e$", r"review and revise$"),                  # split stages: draft -> review -> finalise
 ]
 
 
+_STAGE_RULES = (r"revise|proofread|improve the draft", r":\s*finali[sz]e$")
+
+
+def _component(title: str) -> str:
+    """'ER diagram: review and revise' -> 'er diagram' ('' when there is no component prefix)."""
+    head = title.split(":", 1)[0].strip().lower() if ":" in title else ""
+    return "" if _MEMBER_PREFIX.match(title) else head
+
+
 def _explicit(step: dict, dep: dict) -> bool:
-    """A stated prerequisite: e.g. tables need the ERD, the draft needs the outline, submission needs the docs."""
+    """A stated prerequisite: e.g. tables need the ERD, the draft needs the outline, submission needs the docs.
+    Draft -> review -> finalise of split parts only links parts of the SAME component."""
     title, dt = step["title"].lower(), dep["title"].lower()
+    c1, c2 = _component(step["title"]), _component(dep["title"])
     for who, what in _DEP_RULES:
         if not re.search(who, title):
+            continue
+        if who in _STAGE_RULES and c1 and c2 and c1 != c2:
             continue
         if what == "__IMPLEMENTATION__":
             hit = dep.get("phase") == "Implementation"
@@ -645,6 +752,11 @@ def plan_from_guideline(guideline_text: str | None, fallback_template: str, tota
     hours = total_hours or TEMPLATES[fallback_template]["default_hours"]
     if comps:
         steps, kind, n = build_from_rubric(comps, hours), "rubric", len(comps)
+        units = query_count(text, len(roles or []))
+        for x in steps:
+            if units and re.search(r"(?i)quer", x["title"]):
+                x["units"] = units
+        steps = per_member_rubric(steps, roles or [], text)
     else:
         steps, kind, n = build_from_template(fallback_template, total_hours), "template", 0
     return infer_dependencies(order_by_phase(split_long_steps(steps))), kind, n

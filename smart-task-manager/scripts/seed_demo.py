@@ -9,15 +9,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core import clock, db                                   # noqa: E402
 from core.risk import predict_student_risk, load_model  # noqa: E402
 from core.scheduler import schedule                   # noqa: E402
-from core import collab, meetings                      # noqa: E402
+from core import collab, meetings, turnitin            # noqa: E402
 from core.templates import (assign_roles, build_from_template, infer_dependencies, order_by_phase,  # noqa: E402
                             split_long_steps)
 
 db.init_db()
 T = clock.today()
+DEMO_PASSWORD = "demo1234"
 u = db.get_or_create_user("demo")
 teammate = db.get_or_create_user("alex")              # demo group of 3: demo (leader), alex and sam
 sam = db.get_or_create_user("sam")
+for x in (u, teammate, sam):                          # the demo accounts always have the demo password
+    db.set_password(x["id"], DEMO_PASSWORD)
 with db.connect() as con:
     con.execute("DELETE FROM assignments WHERE user_id=?", (u["id"],))
 
@@ -42,6 +45,8 @@ demo = [
 for title, module, tmpl, hours, ago, due, n_done, roles in demo:
     subs = infer_dependencies(order_by_phase(split_long_steps(build_from_template(tmpl, hours))))
     subs = assign_roles(subs, [name for name, _ in roles or []])
+    if turnitin.checkpoint_applies(title, "", tmpl):              # not for exam revision / talk-only work
+        subs = turnitin.add_checkpoint(subs, [name for name, _ in roles or []], "", turnitin.DEFAULT_TARGET)
     planned = schedule(subs, T + timedelta(days=due), start=T - timedelta(days=ago))
     aid = db.create_assignment(u["id"], title, f"Demo: {title}", module, T + timedelta(days=due), bool(roles),
                                "template", planned, [{"name": n, "member": m} for n, m in roles or []],
@@ -78,8 +83,8 @@ db.set_availability(sam["id"], ["Wed-Evening", "Thu-Afternoon", "Sat-Morning", "
 group = db.get_assignment(group_id)
 leader = db.get_user(u["id"])
 # the status changes above already made the app suggest "Phase review: Design" -> use that one (held 3 days ago)
-past_id = next((m["id"] for m in meetings.list_meetings(group_id, ("suggested",)) if m["kind"] == "phase_review"),
-               None) or meetings.create_manual(group, leader)
+past_id = next((m["id"] for m in meetings.list_meetings(group_id, ("suggested", "tentative"))
+                if m["kind"] == "phase_review"), None) or meetings.create_manual(group, leader)
 with db.connect() as con:
     con.execute("UPDATE meetings SET kind='phase_review', phase='Design', title='Phase review: Design', "
                 "reason='every step of Design is done' WHERE id=?", (past_id,))
@@ -100,7 +105,43 @@ meetings.schedule(next_id, datetime.fromisoformat(f"{slot['date']}T{slot['time']
                   "https://meet.example.com/mad-group", meetings.build_agenda(group, meetings.get_meeting(next_id)), leader)
 meetings.set_rsvp(next_id, db.get_user(teammate["id"]), "going")
 meetings.set_rsvp(next_id, db.get_user(sam["id"]), "cannot")
+# ---------------- fully automatic meetings: a second group project, meetings planned when it is saved ----------------
+auto_steps = infer_dependencies(order_by_phase(split_long_steps(build_from_template("Programming / system project", 36))))
+auto_steps = assign_roles(auto_steps, ["Project Manager", "Developer", "UI Designer"])
+auto_steps = turnitin.add_checkpoint(auto_steps, ["Project Manager", "Developer", "UI Designer"], "",
+                                     turnitin.DEFAULT_TARGET)
+auto_id = db.create_assignment(u["id"], "Software engineering group project", "Demo: automatic meetings", "SE",
+                               T + timedelta(days=24), True, "template",
+                               schedule(auto_steps, T + timedelta(days=24), start=T),
+                               [{"name": "Project Manager", "member": "demo"}, {"name": "Developer", "member": "alex"},
+                                {"name": "UI Designer", "member": "sam"}], start_date=T)
+db.set_meeting_settings(auto_id, True, 45, "https://meet.example.com/se-group")
+collab.announce_new_assignment(auto_id, leader)
+planned = meetings.plan_meetings(db.get_assignment(auto_id))          # kick-off, phase reviews, final check (tentative)
+kick = meetings.get_meeting(planned[0])
+meetings.set_rsvp(kick["id"], leader, "going")
+meetings.set_rsvp(kick["id"], db.get_user(teammate["id"]), "going")   # 2 of 3 going -> confirmed automatically
+if len(planned) > 1:
+    second = meetings.get_meeting(planned[1])
+    meetings.set_rsvp(second["id"], db.get_user(teammate["id"]), "cannot")
+    meetings.set_rsvp(second["id"], db.get_user(sam["id"]), "cannot")  # 2 of 3 can't -> moved to the next best slot
+# ---------------- Turnitin: one result above the target (amber warning), one finished assignment for History ----------------
+tii = next(x for x in db.list_subtasks(group_id) if x.get("kind") == "turnitin")
+turnitin.record(group_id, tii["id"], db.get_user(teammate["id"]), 27, 8, "Methodology section copied from the template",
+                T - timedelta(days=1))
+done_id = db.create_assignment(u["id"], "Cloud computing lab report", "Demo: finished", "CC", T - timedelta(days=6), False,
+                               "template", schedule(turnitin.add_checkpoint(infer_dependencies(order_by_phase(split_long_steps(
+                                   build_from_template("Written report / essay", 8)))), [], "", 20),
+                                   T - timedelta(days=6), start=T - timedelta(days=20)), start_date=T - timedelta(days=20))
+for x in db.list_subtasks(done_id):
+    if x.get("kind") == "turnitin":
+        turnitin.record(done_id, x["id"], leader, 12, None, "", T - timedelta(days=9))
+    with db.connect() as con:
+        con.execute("UPDATE subtasks SET status='done', completed_at=? WHERE id=?", (x["planned_due"], x["id"]))
 code = db.ensure_join_code(group_id)
-print("Demo user 'demo' created with", len(demo), "assignments. Sign in with username: demo")
+print("Demo user 'demo' created with", len(demo), "assignments.")
+print(f"Sign in as demo, alex or sam — password for all three: {DEMO_PASSWORD}")
 print(f"Demo group 'Mobile app group project': demo leads, alex = Developer, sam = UI Designer (join code {code}).")
 print(f"Demo meetings: a past phase review with notes, and a catch-up on {slot['date']} {slot['time']}.")
+print(f"Automatic meetings: 'Software engineering group project' got {len(planned)} planned meetings "
+      "(kick-off confirmed by RSVPs, the next one moved because 2 of 3 can't come).")

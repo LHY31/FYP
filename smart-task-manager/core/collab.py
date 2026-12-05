@@ -169,6 +169,11 @@ def set_status(step_id: int, new: str, actor: dict, reason: str | None = None) -
     s, a, roles = _context(step_id)
     if new == "blocked" and not (reason or "").strip():
         raise ValueError("Say why the step is blocked.")
+    if new == "done" and s.get("kind") == "submit":         # Turnitin checkpoint before submitting
+        from core import turnitin
+        why = turnitin.submit_blocked(a)
+        if why:
+            raise ValueError(why)
     if new == "done" and a["is_group"] and actor["username"] != reviewer_of(a):
         new = "review"
     if new == s["status"] and new != "blocked":

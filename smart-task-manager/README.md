@@ -11,6 +11,7 @@ A web-based smart task manager that uses machine learning and an LLM to help stu
 | Dashboard | KPIs, focus list, risk overview, deadline timeline, progress | FR: Progress & deadline dashboard |
 | Workload Balancer | Weekly hours across all assignments vs your capacity, finds overloaded weeks, suggests starting lighter assignments early (one-click apply) | FR: Multi-task workload balancing |
 | Team | Group work: join code, member roles, step status + review, hand-offs, comments, notifications, team progress and activity feed (no personal risk data) | Collaboration |
+| Turnitin checkpoint | A "Run the Turnitin check" step before submission, link to APU LMS, similarity / AI-writing % recorded by hand, submission locked until within the target | Academic integrity |
 | History | Previous assignments: completed on time / late / missed, per-step planned vs actual dates, search and filters, reuse an old plan | FR: Persistent storage, progress tracking |
 | Feedback | In-app System Usability Scale (10 statements, 1-5) with optional programme / year / comment; shows the tester their 0-100 score. Admins (`ADMIN_USERS`) see the results: mean / median / min / max, grade band, histogram, per-item averages and a CSV download | Objective 4: Usability evaluation (SUS) |
 
@@ -25,12 +26,20 @@ streamlit run app.py
 ```
 Next time you only need: `cd` into the folder → `source venv/bin/activate` → `streamlit run app.py`.
 If `python3` is not found, install Python 3.12 from https://www.python.org/downloads/macos/
-The browser opens at http://localhost:8501. Sign in with any username.
+The browser opens at http://localhost:8501. Open **Create account** the first time, then **Sign in**.
 
-**Passwords:** optional. A new username can set one when signing in; an existing account without a password
-can add one by signing in with a password. After that the password is required. Passwords are stored as salted PBKDF2 hashes.
+**Accounts:** the sign-in page has two tabs.
+- **Sign in** needs a username and password. An unknown username is an error ("No account with this username"),
+  never a new account. After 5 failed tries in one browser session the page waits 30 seconds.
+- **Create account**: username 3–30 characters (a–z 0–9 . _ -, stored lower-case), password at least 8 characters
+  plus confirmation. Usernames are unique in any letter case; the database UNIQUE constraint is the final check, so
+  two people registering the same name at the same moment can't both succeed (`db.UsernameTaken`). New accounts go
+  to My profile first.
+- An **older account without a password** must set one ("Set a password to secure your account") before entering.
+- Passwords are salted PBKDF2 hashes; they are never shown or logged. Change it in **My profile → Change password**.
 
-**Demo data** (for screenshots / viva): `python3 scripts/seed_demo.py`, then sign in as `demo`.
+**Demo data** (for screenshots / viva): `python3 scripts/seed_demo.py`, then sign in as `demo`, `alex` or `sam`
+with the password `demo1234` (the script prints it).
 
 ## Turn on the AI breakdown (optional but recommended)
 Without a key the app still works — it uses the rule-based templates (this is the fallback in your report).
@@ -69,6 +78,9 @@ core/db.py              SQLite or Postgres (users, assignments, subtasks, roles,
                         activity, sus_responses)
 core/collab.py          group work: status + review, dependencies, comments, notifications, join codes, team view
 core/meetings.py        automatic group meetings: triggers, slot scoring, agenda, RSVP, action items, .ics
+core/turnitin.py        Turnitin checkpoint: link, target, results, submission lock
+core/reports.py         leader reports: contribution (workload) matrix + weekly summary
+tests/                  unit tests (python tests/test_<name>.py, or pytest tests)
 core/semester.py        teaching weeks <-> dates
 core/clock.py           "today" in the student's time zone
 core/llm.py             LLM prompts, model fallback chain, JSON validation, fallback to templates
@@ -115,9 +127,8 @@ admin when the data is on a temporary disk; download the CSV after each test ses
 ## Time zone and passwords
 "Today" (overdue steps, the week strip, the greeting) uses `TIMEZONE` from the secrets, default
 `Asia/Kuala_Lumpur`, not the server clock (Streamlit Cloud runs in UTC).
-A password can only be added or changed in **My profile → Password** after signing in, so nobody can lock another
-user out by "setting" a password on their account from the sign-in page. Admin users (ADMIN_USERS) only see the
-SUS results once their account has a password.
+Every account has a password (see *Accounts* above). Admin users (ADMIN_USERS) only see the SUS results once their
+account has a password.
 
 ## Semester calendar and deadlines
 In **My profile → Semester calendar** set the start of teaching Week 1 (a Monday) and the number of weeks
@@ -169,7 +180,13 @@ once) and `activity`. The logic is in `core/collab.py`.
 
 Demo: `python3 scripts/seed_demo.py` creates the group "Mobile app group project" with **demo** (leader),
 **alex** (Developer) and **sam** (UI Designer) — one step waiting for review, one blocked, comments and
-notifications. Sign in as each to see the three views.
+notifications. Sign in as each (password `demo1234`) to see the three views.
+**When is a group assignment completed?** Only when the whole group is done: every step is Done, or the submission
+step is Done. A member whose own steps are all done keeps it under All / Group work with a green **Your part is
+done** chip, the team progress ("Team: 33 of 35 steps") and Low risk — on My tasks, the Dashboard and in the filter
+counts (`core/ui.py` `team_progress` / `load_overview`). Joining a group whose role has no open steps says so.
+A member username with no account yet shows a grey **not registered yet** chip in New assignment and Edit → Team;
+it is still allowed, and that person sees the group as soon as they create an account with exactly that username.
 
 ## Automatic group meetings
 - **Availability.** My profile has a weekly grid (Mon–Sun × Morning 10:00 / Afternoon 14:00 / Evening 20:00);
@@ -204,3 +221,69 @@ review / Mark done, Mark blocked with a reason, Approve / Request changes for th
 owner, due date with teaching week, hours, what it depends on and what it unlocks, the comments thread, and Break
 down further / Edit assignment / Reassign (leader). The dialog stays open while you work in it; closing it keeps
 the filter and the scroll position.
+
+### Fully automatic meetings (on by default, per assignment)
+- **Meeting plan when a group assignment is saved** — all *tentative*: a kick-off within 2 days of the start, a
+  phase review at the planned end of each phase (the latest mini-deadline of its steps, +0–2 days; skipped when it
+  would fall right after another meeting), and a final check 3–4 days before the deadline. Each one is put in the
+  best slot of its window (`best_slots()`: availability, other assignments' deadlines, never two meetings of the
+  same members at the same time; evenings if nobody set their free times).
+- **Triggers** (phase done early, a step blocked > 2 days, 2+ steps overdue) book a tentative meeting directly
+  (a planned phase review is moved forward instead); the 3-day cooldown stays.
+- **Tentative → confirmed** automatically when at least half of the members answered Going, or 24 h before it
+  starts. If more than half answered "Can't make it", it moves to the next best slot and everyone is told
+  ("moved to Thu 8 pm (03 Dec) — 3/4 can come").
+- The leader can still change the time / place or cancel; everyone can always RSVP. Members without free times get
+  one reminder and a banner on the Team page.
+- Tentative meetings are dashed, confirmed ones solid (Dashboard week strip and Team page).
+- **Settings** (Team → Meetings → Settings, leader): Automatic meetings on / off (off = only suggestions, the
+  leader picks the time), usual length (default 60 min), default place or online link. Stored on the assignment
+  (`auto_meetings`, `meeting_minutes`, `meeting_link`).
+- Demo: "Software engineering group project" — its kick-off was confirmed by RSVPs and its Design review was moved
+  because 2 of 3 couldn't come.
+
+### Editing (My tasks)
+- **Edit** on an assignment opens the *Edit assignment* dialog: **Details** (title, module, start, deadline with
+  teaching week) and **Team** (group work: roles and members; renaming a role keeps its steps). Steps are edited one
+  at a time. The bulk table is still there, collapsed under *Advanced: edit all steps as a table* (Step, Who, Hours,
+  Finish by).
+- Clicking a step → **Edit step**: title, what "done" looks like, owner, hours, finish-by date and depends on
+  (steps that already wait for this one can't be chosen, so there are no loops). Saving checks that the date is
+  after every step it depends on and not after the deadline.
+- **+ Add step** under each phase: title, owner, hours, depends on — the date is set automatically (after its
+  prerequisites, or at the end of the phase).
+- Mini-deadlines are recalculated automatically when the deadline, hours or dependencies change, with a short
+  summary ("4 steps moved, latest now Fri 15 Jan"). Steps are listed by phase, then finish-by date.
+- Dependency order is enforced after every date change (edit, break down, workload "Apply", new steps); a one-off
+  migration fixed saved plans where a step was due before its prerequisite.
+
+## Turnitin checkpoint (core/turnitin.py)
+Turnitin has no student API, so the app does **not** check plagiarism itself.
+- Every new plan gets **"Run the Turnitin check (target ≤ 20%)"** in the last phase, 3 days before the submission
+  step (2 for very short plans), owned by the leader — or one per member ("Member 2: Run the Turnitin check on your
+  section") when the brief says each member submits their own section. The submission step waits for it.
+- The target comes from the guideline when it states one ("similarity must be below 15%"), otherwise 20%.
+- The step's details have **Open Turnitin (APU LMS)** (opens a new tab). Link order: the assignment's own
+  *Turnitin submission link* (Edit assignment → Details) → `TURNITIN_URL` in secrets (read with `st.secrets.get`,
+  optional) → `https://lms2.apiit.edu.my/mod/assign/view.php?id=1285999`.
+- Record the **similarity %**, optional **AI-writing %**, a note and the date checked (`turnitin_checks` table).
+  Above the target: amber warning on the step, the assignment card and the Team page; the leader is notified.
+- The final **submission step can't be marked Done** until the latest result is within the target, unless the
+  leader overrides it with a reason (`assignments.turnitin_override`).
+- History shows the recorded similarity for each finished assignment.
+
+## Leader reports (Team page)
+- **Contribution matrix** — per member: role, steps done / assigned, hours done (estimated hours of Done steps),
+  share of all done hours %, on-time steps % (Done on or before the finish-by date) and the Turnitin result of
+  their section. The leader and the reviewer see everyone and can **Download CSV** or **Download Word** (python-docx:
+  "Workload matrix – <assignment>", "Generated from task records in Smart Task Manager on <date>", signature lines
+  for every member — ready for the report's workload matrix). Members see only their own row.
+- **Weekly summary** (leader) — plain text for the past and next 7 days: done this week, late or blocked (with days
+  late), due next week, the next meeting (time, link) and the Turnitin status, with emoji bullets for a WhatsApp
+  group. Shown in a code box (one-click copy); **Post to team activity** logs it and notifies every member.
+
+## Tests
+`tests/` holds unit tests that run on their own temporary database (app.db is never touched):
+`test_completion.py` (a group is Completed only when the whole team is done), `test_accounts.py` (unique usernames in any case, unknown username creates nothing, wrong / right password, a
+member who registers later sees the group), `test_contribution.py` (matrix numbers, member visibility, CSV / Word,
+weekly summary), `test_turnitin.py`, `test_analysis.py`. Run `python tests/test_contribution.py` (each file) or `pytest tests`.

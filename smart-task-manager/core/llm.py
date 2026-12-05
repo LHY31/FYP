@@ -395,7 +395,8 @@ to plan the work. Today's date is {today}. Respond with JSON only, in this exact
   "deadline_week": the teaching week number if the submission is given as a week (e.g. "Week 10", "W10"), else null,
   "deadline_weekday": "Mon".."Sun" if a weekday is given together with that week, else null,
   "is_group": true or false,
-  "group_size": number of students per group (e.g. "groups of 5" -> 5), or 0 if individual / not stated,
+  "group_size": number of students per group (e.g. "groups of 5" -> 5; for a range such as "4-5 members" use the
+                larger number, 5), or 0 if individual / not stated,
   "roles": ["one role per group member (exactly group_size roles); empty list if individual"],
   "total_hours": realistic total hours of work for ONE student (or the whole group if group work), or 0,
   "summary": "3-6 short sentences: what must be delivered, format/length, key requirements and marking focus"}}
@@ -517,6 +518,31 @@ def _summary_sentences(lines: list[str], title: str, limit: int = 700) -> str:
 
 
 _NUMBER_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
+_N = r"(\d{1,2}|two|three|four|five|six|seven|eight)"
+_GROUP_SIZE = [
+    # "groups of 4", "a group of (4-5) members", "teams of 4 to 5", "groups of four or five", "groups of up to 5"
+    re.compile(rf"(?i)\b(?:groups?|teams?)\s+of\s+(?:up\s+to\s+|maximum\s+(?:of\s+)?|max\.?\s+)?\(?\s*{_N}"
+               rf"(?:\s*(?:-|–|—|to|or)\s*{_N})?\s*\)?"),
+    # "4-5 members per group", "(4–5) students in each group", "5 members in a team"
+    re.compile(rf"(?i)\(?\s*{_N}(?:\s*(?:-|–|—|to|or)\s*{_N})?\s*\)?\s*(?:members|students|people|persons)\s*"
+               rf"(?:per|in each|in a|for each|each)\s*(?:group|team)"),
+    # "maximum of 5 members", "minimum 4 and maximum 5 students"
+    re.compile(rf"(?i)\bmaximum\s+(?:of\s+)?{_N}\s*(?:members|students)"),
+]
+
+
+def group_size_range(text: str) -> tuple[int, int]:
+    """(smallest, largest) group size the brief states, e.g. 'a group of (4-5) members' -> (4, 5);
+    (0, 0) when it says nothing. The largest is used for the number of roles."""
+    num = lambda v: int(v) if v and v.isdigit() else _NUMBER_WORDS.get((v or "").lower(), 0)
+    for pat in _GROUP_SIZE:
+        m = pat.search(text or "")
+        if m:
+            vals = [num(v) for v in m.groups() if v]
+            vals = [v for v in vals if 1 < v <= 12]
+            if vals:
+                return min(vals), max(vals)
+    return 0, 0
 
 
 def _rule_based_analysis(text: str, filename: str) -> dict:
@@ -543,12 +569,8 @@ def _rule_based_analysis(text: str, filename: str) -> dict:
 
     group_hits, indiv_hits = len(re.findall(r"\bgroups?\b|\bteam\b", low)), len(re.findall(r"\bindividual\b", low))
     is_group = group_hits > indiv_hits and group_hits >= 2
-    size = 0
-    m = re.search(r"(?i)(?:groups?|teams?) of (\d|two|three|four|five|six|seven|eight)\b", text) or \
-        re.search(r"(?i)(\d)\s*(?:members|students)\s*(?:per|in each|in a)\s*(?:group|team)", text)
-    if m:
-        v = m.group(1).lower()
-        size = int(v) if v.isdigit() else _NUMBER_WORDS.get(v, 0)
+    lo, size = group_size_range(text)
+    if size:
         is_group = True
 
     summary = _summary_sentences(lines, title)
@@ -556,6 +578,7 @@ def _rule_based_analysis(text: str, filename: str) -> dict:
     if roles:
         is_group, size = True, max(size, len(roles))
     return {"title": title, "module": module, "deadline": deadline, "is_group": is_group, "group_size": size,
+            "group_size_text": (f"{lo}–{size}" if lo and lo != size else str(size)) if size else "",
             "roles": roles, "total_hours": 0, "summary": summary}
 
 
@@ -684,6 +707,9 @@ def analyse_guideline(text: str, filename: str, sem: Semester | None = None) -> 
                                                 f"{trim_guideline(text)}\n\"\"\""}]
         facts, model, errors, _ = chat_json(messages, 0.1, _parse_facts)
         if facts:
+            lo, hi = group_size_range(text)
+            if hi:                                       # e.g. "a group of (4-5) members" -> 5 roles, show "4–5"
+                facts.update(group_size=hi, is_group=True, group_size_text=f"{lo}–{hi}" if lo != hi else str(hi))
             members = member_role_names(text)
             if members:
                 facts.update(roles=members, is_group=True, group_size=max(facts["group_size"], len(members)))

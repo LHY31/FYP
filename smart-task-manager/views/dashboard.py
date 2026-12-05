@@ -23,7 +23,7 @@ hour = clock.now().hour
 greeting = "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
 name = user["username"].replace("_", " ").title()
 my_steps = [(a, s) for a in items for s in a["mine"]]
-todo = [(a, s) for a, s in my_steps if s["status"] != "done"]
+todo = [(a, s) for a, s in my_steps if s["status"] != "done" and a["risk"]["level"] != "Done"]  # submitted = done
 due_today = [(a, s) for a, s in todo if s["planned_due"] == today.isoformat()]
 late = sorted([(a, s) for a, s in todo if s["planned_due"] < today.isoformat() and a["risk"]["level"] != "Done"],
               key=lambda x: x[1]["planned_due"])
@@ -149,10 +149,12 @@ with st.container(border=True):
             if hours > daily:
                 html(chip(f"Busy · {hours - daily:g} h over", risk_color("Medium"), size="0.64rem"))
             for m in week_meetings.get(d.isoformat(), []):        # group meetings of this day
-                html(f"<div title='{esc(m['assignment_title'])}' style='font-size:0.72rem;line-height:1.3;"
-                     f"border-left:3px solid {c['primary']};padding:3px 6px;margin:2px 0;border-radius:4px;"
-                     f"background:{c['primary']}14'>{icon('groups', c['primary'], '1em')} <b>{m['start_at'][11:16]}</b> "
-                     f"{esc(m['title'])}</div>")
+                tentative = m["status"] == "tentative"            # tentative = dashed, confirmed = solid
+                html(f"<div title='{esc(m['assignment_title'])} · {'tentative' if tentative else 'confirmed'}' "
+                     f"style='font-size:0.72rem;line-height:1.3;border:1px {'dashed' if tentative else 'solid'} "
+                     f"{c['primary']};border-left-width:3px;padding:3px 6px;margin:2px 0;border-radius:4px;"
+                     f"background:{c['primary']}{'08' if tentative else '14'}'>{icon('groups', c['primary'], '1em')} "
+                     f"<b>{m['start_at'][11:16]}</b> {esc(m['title'])}{' (tentative)' if tentative else ''}</div>")
             for a, s in steps:
                 done = s["status"] == "done"
                 with st.container(key=f"mod{module_index(a['module'])}-{s['id']}"):

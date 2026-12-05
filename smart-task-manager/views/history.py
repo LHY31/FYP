@@ -6,6 +6,7 @@ import streamlit as st
 
 from core import clock
 
+from core import turnitin
 from core.templates import match_template
 from core.ui import esc, due_label, chip, current_user, empty_state, load_overview, module_badge, page_header, risk_color, start_of
 
@@ -21,9 +22,10 @@ def summarise(a: dict) -> dict:
     mine = a["mine"] or a["subtasks"]
     deadline = date.fromisoformat(a["deadline"])
     done = [s for s in mine if s["status"] == "done"]
-    all_done = bool(mine) and len(done) == len(mine)
-    finished = max((date.fromisoformat(s["completed_at"]) for s in done if s.get("completed_at")), default=None)
-    on_time_steps = sum(1 for s in done if s.get("completed_at") and s["completed_at"] <= s["planned_due"])
+    # group work is completed only when the whole team is done (same rule as My tasks / Dashboard)
+    all_done = a["team"]["complete"] if a["is_group"] else bool(mine) and len(done) == len(mine)
+    finished = max((date.fromisoformat(s["completed_at"][:10]) for s in done if s.get("completed_at")), default=None)
+    on_time_steps = sum(1 for s in done if s.get("completed_at") and s["completed_at"][:10] <= s["planned_due"])
     if all_done:
         status = "Completed on time" if finished is None or finished <= deadline else "Completed late"
     else:
@@ -78,6 +80,16 @@ STATUS_ICON = {"Completed on time": ":material/check_circle:", "Completed late":
                "Missed (unfinished)": ":material/cancel:"}
 
 
+def reuse_steps(a: dict, roles: list[dict]) -> list[dict]:
+    steps = [{"title": s["title"], "description": s.get("description") or "", "est_hours": s["est_hours"],
+              "phase": s.get("phase"), "kind": s.get("kind"), **({"role": s.get("role")} if roles else {})}
+             for s in a["subtasks"]]
+    text = a.get("description") or ""
+    if turnitin.checkpoint_applies(a["title"], text, match_template(f"{a['title']} {text}")):
+        steps = turnitin.add_checkpoint(steps, [r["name"] for r in roles], text, turnitin.target_of(a))
+    return steps
+
+
 def reuse_plan(a: dict):
     """Open New Assignment with this plan copied, dates moved to start today with the same length."""
     length = max((date.fromisoformat(a["deadline"]) - start_of(a)).days, 1)
@@ -88,8 +100,8 @@ def reuse_plan(a: dict):
         "is_group": bool(a["is_group"]), "role_rows": [{"name": r["name"], "member": r["member"] or ""}
                                                        for r in roles],
         "roles": [r["name"] for r in roles],
-        "subtasks": [{"title": s["title"], "description": s.get("description") or "", "est_hours": s["est_hours"],
-                      "phase": s.get("phase"), **({"role": s.get("role")} if roles else {})} for s in a["subtasks"]],
+        "subtasks": reuse_steps(a, roles),
+        "turnitin_target": turnitin.target_of(a),
         "source": "reused", "error": None, "reused_from": a["title"],
         "template": match_template(f"{a['title']} {a.get('description') or ''}")}
     st.switch_page("views/new_assignment.py")
@@ -98,7 +110,9 @@ def reuse_plan(a: dict):
 for a in shown:
     info = a["info"]
     c = STATUS_COLOR[info["status"]]
+    tii = turnitin.latest(a["id"])
     header = (f"{a['title']}  ·  {info['status'].lower()}  ·  due {due_label(a, user, year=True)}"
+              + (f"  ·  Turnitin {tii['similarity']:g}%" if tii else "")
               + (f"  ·  {a['module']}" if a["module"] else ""))
     with st.expander(header, icon=STATUS_ICON[info["status"]]):
         tags = [chip(info["status"], c)]
@@ -108,6 +122,12 @@ for a in shown:
             tags.append("Group" + ("" if a["is_owner"] else f" · shared by {esc(a['owner'])}"))
         st.markdown(" &nbsp;·&nbsp; ".join(tags), unsafe_allow_html=True)
 
+        if tii:
+            t_ok = tii["similarity"] <= turnitin.target_of(a)
+            st.markdown(chip(f"Turnitin similarity {tii['similarity']:g}% (target {turnitin.target_of(a):g}%)"
+                             + (f" · AI-writing {tii['ai_percent']:g}%" if tii.get("ai_percent") is not None else "")
+                             + f" · checked {date.fromisoformat(tii['checked_on']):%d %b}",
+                             risk_color("Low") if t_ok else risk_color("Medium")), unsafe_allow_html=True)
         k1, k2, k3, k4 = (col.container(border=True) for col in st.columns(4))
         k1.metric("Steps done", f"{info['done']}/{info['total']}")
         k2.metric("Hours done", f"{info['hours']:g} h")

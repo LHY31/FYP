@@ -8,7 +8,7 @@ from datetime import date, datetime, time as dtime, timedelta
 import pandas as pd
 import streamlit as st
 
-from core import clock, collab, db, meetings
+from core import clock, collab, db, meetings, reports, turnitin
 from core.ui import (bar, chip, colors, current_user, due_label, empty_state, esc, html, icon, module_badge,
                      page_header, risk_color)
 
@@ -33,6 +33,11 @@ a = next(x for x in groups if x["id"] == aid)
 is_leader = a["owner"] == user["username"]
 ov = collab.team_overview(a)
 today = clock.today()
+people = meetings.members_of(a)
+if user["username"] in people and not meetings.availability(user):
+    with st.container(horizontal=True, vertical_alignment="center", key="avail_banner"):
+        st.warning("Add your free times so meetings fit you.", icon=":material/event_available:", width="stretch")
+        st.page_link("views/onboarding.py", label="Add free times", icon=":material/arrow_forward:")
 
 # ---------------- progress vs time ----------------
 with st.container(border=True):
@@ -47,6 +52,14 @@ with st.container(border=True):
                 + bar(ov["elapsed"], c["muted"], height=8), unsafe_allow_html=True)
     st.caption("On track = the share of planned hours that is done is not more than 10 points behind the share "
                "of time that has passed.")
+    tii = turnitin.status(a)
+    if tii["over"]:
+        s_, r_ = tii["over"][0]
+        st.warning(f"Turnitin: the latest similarity is {r_['similarity']:g}% (target {tii['target']:g}%) on "
+                   f"“{s_['title']}”. The submission step stays locked until it is within the target.",
+                   icon=":material/warning:")
+    elif tii["checks"] and tii["missing"] and date.fromisoformat(a["deadline"]) - today <= timedelta(days=5):
+        st.info(f"Turnitin check not recorded yet (target {tii['target']:g}%).", icon=":material/fact_check:")
 
 # ---------------- members (step-level data only) ----------------
 with st.container(border=True):
@@ -93,6 +106,39 @@ with st.container(border=True):
                 collab.set_reviewer(aid, rv, user)
                 st.session_state["team_flash"] = f"{rv} now reviews the steps."
                 st.rerun()
+
+# ---------------- contribution matrix (leader / reviewer: everyone; members: their own row) ----------------
+with st.container(border=True):
+    see_all = reports.can_see_all(a, user["username"])
+    html("<div class='stm-section'><span>Contribution matrix</span><span class='stm-muted'>"
+         + ("from the task records" if see_all else "your own row — the leader sees everyone's") + "</span></div>")
+    rows = reports.visible_rows(a, user["username"])
+    if rows:
+        st.dataframe(pd.DataFrame(reports.table_rows(rows)), hide_index=True, width="stretch")
+    else:
+        html("<div class='stm-muted'>You don't hold a role in this assignment.</div>")
+    st.caption("Hours done = estimated hours of the Done steps. Share = their part of all done hours. On time = "
+               "Done on or before the step's finish-by date.")
+    if see_all and rows:
+        c1, c2 = st.columns(2)
+        safe = "".join(ch if ch.isalnum() else "_" for ch in a["title"])[:40]
+        c1.download_button("Download CSV", reports.matrix_csv(a, rows), file_name=f"workload_matrix_{safe}.csv",
+                           mime="text/csv", icon=":material/download:", width="stretch", key=f"wm_csv_{aid}")
+        c2.download_button("Download Word", reports.matrix_docx(a, rows), file_name=f"workload_matrix_{safe}.docx",
+                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                           icon=":material/description:", width="stretch", key=f"wm_docx_{aid}")
+
+# ---------------- weekly summary to share (leader) ----------------
+if is_leader:
+    with st.expander("Weekly summary", icon=":material/summarize:"):
+        summary = reports.weekly_summary(a)
+        st.caption("The past 7 days and the next 7 days — copy it into your group chat (copy button at the top "
+                   "right of the box).")
+        st.code(summary, language=None, wrap_lines=True)
+        if st.button("Post to team activity", icon=":material/campaign:", key=f"ws_post_{aid}"):
+            reports.post_summary(a, user, summary)
+            st.session_state["team_flash"] = "Weekly summary posted — everyone in the group was notified."
+            st.rerun()
 
 # ---------------- blocked and overdue steps ----------------
 with st.container(border=True):
@@ -146,16 +192,36 @@ if not is_leader:
 
 # ---------------- meetings ----------------
 ANSWER = {"going": "Going", "cannot": "Can't make it"}
-people = meetings.members_of(a)
+auto = meetings.auto_on(a)
 with st.container(border=True):
-    head, act = st.columns([4, 1.4], vertical_alignment="center")
-    head.markdown("<div class='stm-section' style='margin:0'><span>Meetings</span></div>", unsafe_allow_html=True)
+    head, act, cfg = st.columns([4, 1.4, 1.4], vertical_alignment="center")
+    head.markdown("<div class='stm-section' style='margin:0'><span>Meetings</span>"
+                  + chip("automatic" if auto else "manual", c["primary"] if auto else c["muted"]) + "</div>",
+                  unsafe_allow_html=True)
     if is_leader and act.button("Plan a meeting", icon=":material/event:", key="mt_new", width="stretch"):
         meetings.create_manual(a, user)
         st.rerun()
-    st.caption("Suggested automatically when a phase is finished, when work is stuck (a step blocked for more than "
-               "2 days, or 2+ steps overdue) and 4 days before the deadline. Slots use everyone's availability "
-               "(My profile) and skip days when a member has another assignment due.")
+    if is_leader:
+        with cfg.popover("Settings", icon=":material/tune:", width="stretch"):
+            on = st.toggle("Automatic meetings", auto, key=f"mt_auto_{aid}",
+                           help="Book a kick-off, a review at the end of each phase and a final check, confirm "
+                                "them when enough people are going, and move them when most can't come.")
+            mins = st.number_input("Usual length (minutes)", 15, 240, int(a.get("meeting_minutes") or 60), 15,
+                                   key=f"mt_mins_{aid}")
+            link = st.text_input("Default place or online link", a.get("meeting_link") or "", key=f"mt_link_{aid}",
+                                 placeholder="https://meet.google.com/...")
+            if st.button("Save settings", key=f"mt_cfg_{aid}", type="primary"):
+                db.set_meeting_settings(aid, on, mins, link)
+                made = meetings.plan_meetings(a) if on and not auto else []
+                st.session_state["team_flash"] = ("Meeting settings saved."
+                                                  + (f" {len(made)} tentative meeting(s) planned." if made else ""))
+                st.rerun()
+    st.caption(("Automatic: a kick-off, a review at the end of each phase and a final check are booked as "
+                "tentative; extra meetings are booked when a phase finishes early or work is stuck. A meeting is "
+                "confirmed when half the group is going (or 24 h before), and moved when most can't come. "
+                if auto else "Manual: meetings are only suggested; the leader picks the time. ")
+               + "Times use everyone's free times (My profile), or evenings if nobody set them, and skip days when "
+               "a member has another assignment due.")
     all_m = meetings.list_meetings(aid)
     if not all_m:
         html("<div class='stm-muted'>No meetings yet.</div>")
@@ -197,14 +263,18 @@ with st.container(border=True):
                 meetings.dismiss(m["id"], user)
                 st.rerun()
 
-    for m in [x for x in all_m if x["status"] in ("scheduled", "done")][::-1]:
+    timed = [x for x in all_m if x["status"] in meetings.TIMED]
+    upcoming = [x for x in timed if x["status"] != "done" and datetime.fromisoformat(x["start_at"]) >= clock.now()]
+    for m in sorted(timed, key=lambda x: x["start_at"]):
         start = datetime.fromisoformat(m["start_at"])
         past = start < clock.now()
         answers = meetings.rsvps(m["id"])
-        label = (f"{m['title']} · {start:%a %d %b, %H:%M}" + (" · done" if m["status"] == "done" else
-                                                              " · past" if past else ""))
-        with st.expander(label, icon=":material/event_available:" if m["status"] == "done" else ":material/event:",
-                         expanded=m["status"] != "done"):
+        state = "done" if m["status"] == "done" else "confirmed" if meetings.is_confirmed(m) else "tentative"
+        label = (f"{m['title']} · {start:%a %d %b, %H:%M} · "
+                 + ("done" if state == "done" else "past" if past else state))
+        with st.container(key=f"mtg_{state}_{m['id']}"), \
+                st.expander(label, icon=":material/event_available:" if state != "tentative" else ":material/event:",
+                            expanded=m in upcoming[:2]):
             html(f"<div style='font-size:0.85rem'>{icon('schedule', size='1em')} {start:%A %d %B, %H:%M} · "
                  f"{int(m['duration_min'] or 60)} min"
                  + (f" · {icon('place', size='1em')} {esc(m['location'])}" if m.get("location") else "") + "</div>"
@@ -226,6 +296,19 @@ with st.container(border=True):
             r3.download_button("Add to calendar", meetings.to_ics(m, a), file_name=f"meeting-{m['id']}.ics",
                                mime="text/calendar", icon=":material/calendar_add_on:", key=f"mt_ics_{m['id']}",
                                width="stretch")
+            if is_leader and m["status"] != "done" and not past:          # leader: change time / place or cancel
+                ch1, ch2 = st.columns(2)
+                with ch1.popover("Change time or place", icon=":material/edit_calendar:", width="stretch"):
+                    nd = st.date_input("Date", start.date(), min_value=clock.today(), key=f"mt_cd_{m['id']}")
+                    nt = st.time_input("Time", start.time(), key=f"mt_ct_{m['id']}")
+                    nl = st.number_input("Minutes", 15, 240, int(m["duration_min"] or 60), 15, key=f"mt_cl_{m['id']}")
+                    npl = st.text_input("Place or link", m.get("location") or "", key=f"mt_cp_{m['id']}")
+                    if st.button("Save and tell everyone", key=f"mt_cs_{m['id']}", type="primary"):
+                        meetings.reschedule(m["id"], datetime.combine(nd, nt), nl, npl, user)
+                        st.rerun()
+                if ch2.button("Cancel meeting", icon=":material/event_busy:", key=f"mt_cx_{m['id']}", width="stretch"):
+                    meetings.cancel(m["id"], user)
+                    st.rerun()
             if is_leader and m["status"] != "done":
                 new_agenda = st.text_area("Agenda", m.get("agenda") or meetings.build_agenda(a, m), height=200,
                                           key=f"mt_age_{m['id']}")

@@ -158,6 +158,22 @@ def neutral_chip(text: str) -> str:
     return chip(esc(text), colors()["muted"])
 
 
+def member_chips(members: list[str]) -> str | None:
+    """Chips for group members: a grey "not registered yet" note for usernames with no account (still allowed —
+    they see the group as soon as they register with that username). None when there are no members."""
+    from core import db
+    members = list(dict.fromkeys(m for m in members if m))
+    if not members:
+        return None
+    known = db.existing_usernames(members)
+    parts = [chip(esc(m), colors()["primary"]) if m in known
+             else neutral_chip(f"{m} · not registered yet") for m in members]
+    note = ("<div class='stm-muted' style='font-size:0.75rem;margin-top:4px'>Not registered yet = no account with "
+            "that username. They see this group as soon as they create an account with exactly that name.</div>"
+            if len(known) < len(members) else "")
+    return f"<div style='display:flex;flex-wrap:wrap;gap:6px;margin:4px 0'>{''.join(parts)}</div>{note}"
+
+
 def icon(name: str, color: str | None = None, size: str = "1.05em") -> str:
     """Google Material Symbol inside custom HTML (Streamlit already loads the font)."""
     style = f"font-size:{size};" + (f"color:{color};" if color else "")
@@ -284,10 +300,29 @@ def load_overview(user: dict) -> list[dict]:
         roles = db.list_roles(a["id"])
         my_roles = {r["name"] for r in roles if r["member"] == user["username"]}
         mine = [s for s in subs if s.get("role") in my_roles] if my_roles else subs
-        r = task_risk(probs, mine or subs, date.fromisoformat(a["deadline"]), user.get("daily_hours") or 3)
+        deadline = date.fromisoformat(a["deadline"])
+        team = team_progress(subs)
+        r = task_risk(probs, mine or subs, deadline, user.get("daily_hours") or 3)
+        part_done = False
+        if team["complete"]:
+            r = {**r, "level": "Done", "score": 0.0, "remaining_h": 0, "progress": 1.0}
+        elif r["level"] == "Done":
+            # my part is finished but the team's is not: the assignment stays active, at Low risk
+            part_done = bool(a["is_group"])
+            r = {**r, "level": "Low", "score": 0.0, "progress": 1.0, "remaining_h": 0}
         out.append({**a, "subtasks": subs, "mine": mine, "roles": roles, "my_roles": my_roles,
-                    "is_owner": a["user_id"] == user["id"], "risk": r, "priority": priority(r)})
+                    "is_owner": a["user_id"] == user["id"], "risk": r, "team": team, "part_done": part_done,
+                    "priority": -0.5 if part_done else priority(r)})
     return sorted(out, key=lambda x: x["priority"], reverse=True)
+
+
+def team_progress(subs: list[dict]) -> dict:
+    """The whole assignment: {'done', 'total', 'left', 'complete'}. Complete = every step is done, or the
+    submission step (kind 'submit') is done."""
+    done = sum(1 for s in subs if s["status"] == "done")
+    submitted = any(s.get("kind") == "submit" and s["status"] == "done" for s in subs)
+    return {"done": done, "total": len(subs), "left": len(subs) - done,
+            "complete": bool(subs) and (done == len(subs) or submitted)}
 
 
 def start_of(a: dict) -> date:

@@ -3,14 +3,14 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
-from core import clock, collab, db, semester
+from core import clock, collab, db, meetings, semester, turnitin
 from core.llm import (GUIDELINE_TYPES, analyse_guideline, break_down_step, decompose, extract_guideline_text,
                       llm_available)
 from core.scheduler import schedule
 from core.templates import (TEMPLATES, assign_roles, build_from_template, find_marking_components, find_member_sections,
                             infer_dependencies, match_template, order_by_phase, plan_from_guideline, split_long_steps,
                             suggest_roles)
-from core.ui import esc, risk_color, user_semester, bar, chip, colors, current_user, html, icon, module_badge, page_header
+from core.ui import esc, member_chips, risk_color, user_semester, bar, chip, colors, current_user, html, icon, module_badge, page_header
 
 user = current_user()
 c = colors()
@@ -177,7 +177,8 @@ with st.container(key="nadetails"):
                                   if f["deadline_source"] != "default" else
                                   f"deadline **Week {f['deadline_week']}** (no semester start yet, estimated below)"
                                   if f.get("deadline_week_unresolved") else "no deadline (estimated below)"),
-                                 ("**group** work" + (f" ({f['group_size']} per group)" if f["group_size"] else ""))
+                                 ("**group** work" + (f" ({f.get('group_size_text') or f['group_size']} per group)"
+                                                      if f["group_size"] else ""))
                                  if f["is_group"] else "**individual** work",
                                  f"about **{f['total_hours']:g} h**" if f["total_hours"] else ""] if x]
             how = f"AI · {f['model']}" if pdf["how"] == "llm" and f.get("model") else \
@@ -234,8 +235,10 @@ with st.container(key="nadetails"):
                 pdf_roles = pdf["facts"]["roles"] if pdf else []
                 suggested = (pdf_roles + suggest_roles(detected, n)[len(pdf_roles):])[:n] if pdf_roles \
                     else suggest_roles(detected, n)
+                size_text = (pdf["facts"].get("group_size_text") if pdf else "") or str(size)
                 if size and len(people) < size:
-                    st.caption(f"The guideline says groups of **{size}** — add {size - len(people)} more teammate(s).")
+                    st.caption(f"The guideline says groups of **{size_text}** — {n} roles are suggested. Add "
+                               f"{size - len(people)} more teammate(s), or delete a role if your group is smaller.")
                 st.caption(f"Roles suggested {'from the guideline' if pdf_roles else f'for a **{detected.lower()}**'} — "
                            "click a cell to rename a role or change who does it. Add a row for an extra role.")
                 team = st.data_editor(
@@ -245,11 +248,26 @@ with st.container(key="nadetails"):
                                    "member": st.column_config.TextColumn("Who (username)")},
                     num_rows="dynamic", hide_index=True, width="stretch",
                     key=f"na_team_{'_'.join(people)}_{detected}_{n}_{len(pdf_roles)}")
+                # Every row is one person's role. Duplicate role names (e.g. six "Team Member" rows) used to be
+                # dropped, so all their work went to the first one; number them instead: "Team Member 1", "… 2".
                 for r in team.to_dict("records"):
                     name = str(r.get("role") or "").strip()
-                    if name and name.lower() not in {x["name"].lower() for x in role_rows}:
-                        member = r.get("member")
-                        role_rows.append({"name": name, "member": member.strip().lower() if isinstance(member, str) else ""})
+                    member = r.get("member")
+                    member = member.strip().lower() if isinstance(member, str) else ""
+                    if name or member:
+                        role_rows.append({"name": name or "Member", "member": member})
+                chips = member_chips([r["member"] for r in role_rows if r["member"] != user["username"]])
+                if chips:
+                    html(chips)
+                totals = {}
+                for r in role_rows:
+                    totals[r["name"].lower()] = totals.get(r["name"].lower(), 0) + 1
+                seen = {}
+                for r in role_rows:
+                    key = r["name"].lower()
+                    if totals[key] > 1:
+                        seen[key] = seen.get(key, 0) + 1
+                        r["name"] = f"{r['name']} {seen[key]}"
 
     # ---------------- 3. optional extras ----------------
     with st.expander("More options — module, hours, AI or template", icon=":material/tune:"):
@@ -300,6 +318,11 @@ def build_draft():
             subs = assign_roles(infer_dependencies(order_by_phase(split_long_steps(build_from_template(used, hours or None)))),
                                 roles)
             source, err = "template", None
+    # Turnitin checkpoint before the submission step (target from the guideline, else 20%)
+    tii_target = turnitin.target_from_text(pdf_text) or turnitin.DEFAULT_TARGET
+    brief = f"{pdf_text or ''}\n{description or ''}"
+    if turnitin.checkpoint_applies(title, brief, used):          # only when something written is submitted
+        subs = turnitin.add_checkpoint(subs, roles, brief, tii_target)
     saved_desc = description.strip()
     if pdf_text:
         saved_desc = (saved_desc + "\n\n" if saved_desc else "") + f"[Guideline: {pdf['name']}]"
@@ -312,7 +335,7 @@ def build_draft():
             "pdf_name": pdf["name"] if pdf else None,
             "pdf_facts": pdf["facts"] if pdf else None, "pdf_how": pdf["how"] if pdf else None,
             "dl": dict(st.session_state["na_dl"]) if pdf and st.session_state.get("na_dl") else None,
-            "marking": find_marking_components(pdf_text) if pdf_text else []}
+            "marking": find_marking_components(pdf_text) if pdf_text else [], "turnitin_target": tii_target}
 
 
 def saved_detail(d: dict, n_steps: int) -> str:
@@ -335,9 +358,10 @@ if quick:
         planned = schedule(d["subtasks"], d["deadline"], start=d["start"])
         new_id = db.create_assignment(user["id"], d["title"], d["description"], d["module"], d["deadline"], d["is_group"],
                              d["source"], planned, d["role_rows"], start_date=d["start_date"],
-                             deadline_source=saved_source(d.get("dl")))
+                             deadline_source=saved_source(d.get("dl")), turnitin_target=d.get("turnitin_target"))
         if d["is_group"]:
             collab.announce_new_assignment(new_id, user)
+            meetings.plan_meetings(db.get_assignment(new_id))      # tentative kick-off, phase reviews, final check
             st.session_state["saved_code"] = db.ensure_join_code(new_id)
         st.session_state.pop("draft", None)
         reset_inputs()
@@ -448,6 +472,10 @@ if draft:
             return out
 
         recs = [_clean(r) for r in edited.to_dict("records")]
+        kind_of = {x["title"]: x.get("kind") for x in draft["subtasks"] if x.get("kind")}
+        for r in recs:                                   # the table has no 'kind' column: keep Turnitin / submit marks
+            if r["title"] in kind_of:
+                r["kind"] = kind_of[r["title"]]
         for r in recs:
             r["description"] = r.get("description") or ""
             r["after"] = [t for t in (r.get("after") or []) if isinstance(t, str)]
@@ -520,9 +548,11 @@ if draft:
             new_id = db.create_assignment(user["id"], draft["title"], draft["description"], draft["module"],
                                  draft["deadline"], draft["is_group"], draft["source"], planned,
                                  draft["role_rows"], start_date=draft["start_date"],
-                                 deadline_source=saved_source(draft.get("dl")))
+                                 deadline_source=saved_source(draft.get("dl")),
+                                 turnitin_target=draft.get("turnitin_target"))
             if draft["is_group"]:
                 collab.announce_new_assignment(new_id, user)
+                meetings.plan_meetings(db.get_assignment(new_id))      # tentative kick-off, phase reviews, final check
                 st.session_state["saved_code"] = db.ensure_join_code(new_id)
             del st.session_state["draft"]
             reset_inputs()
@@ -599,8 +629,9 @@ if draft:
                         else f"{icon('info', size='1em')} Uneven — change the “Who” column to share the work out.")
                      + "</div>")
             html(rows)
-        members = [r["member"] for r in draft["role_rows"] if r["member"]]
-        unknown = sorted(set(members) - db.existing_usernames(members))
-        if unknown:
-            team_slot.caption(f":material/info: {', '.join(unknown)} {'has' if len(unknown) == 1 else 'have'} not signed "
-                         "in yet. They will see this assignment once they sign in with that username.")
+        members = [r["member"] for r in draft["role_rows"] if r["member"] and r["member"] != user["username"]]
+        unknown = [m for m in members if m not in db.existing_usernames(members)]
+        chips = member_chips(unknown)                       # only the ones without an account here
+        if chips:
+            with team_slot:
+                html(chips)

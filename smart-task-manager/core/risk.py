@@ -54,10 +54,20 @@ def load_model():
     return model, meta
 
 
+def _row(answers: dict, meta: dict) -> pd.DataFrame:
+    """One model input row. Missing or empty answers become NaN, which the model's imputers fill with the
+    training median / most common value (so an old or partial profile never crashes)."""
+    clean = {f: (None if answers.get(f) in ("", None) else answers.get(f)) for f in meta["features"]}
+    row = pd.DataFrame([clean], columns=meta["features"])
+    num = meta["numeric_features"]
+    row[num] = row[num].apply(pd.to_numeric, errors="coerce")
+    return row
+
+
 def predict_student_risk(answers: dict) -> dict:
     """answers -> {'risk_level', 'probabilities', 'factors'}"""
     model, meta = load_model()
-    row = pd.DataFrame([answers])[meta["features"]]
+    row = _row(answers, meta)
     proba = model.predict_proba(row)[0]
     perf_classes = meta["class_order_performance"]               # ['Low', 'Medium', 'High'] performance
     to_risk = meta["performance_to_risk"]
@@ -71,7 +81,7 @@ def explain(answers: dict, top_n: int = 3) -> dict:
     model, meta = load_model()
     prep = model.named_steps["prep"]
     lr = model.named_steps["model"]
-    row = pd.DataFrame([answers])[meta["features"]]
+    row = _row(answers, meta)
     x = prep.transform(row)
     x = x.toarray()[0] if hasattr(x, "toarray") else np.asarray(x)[0]
     names = [n.split("__", 1)[1] for n in prep.get_feature_names_out()]
@@ -83,9 +93,13 @@ def explain(answers: dict, top_n: int = 3) -> dict:
     medians = meta["feature_medians"]
 
     def describe(k):
+        v = answers.get(k)
         if k == "mental_state":
-            return f"feeling '{answers[k]}'"
-        return f"{'high' if float(answers[k]) >= medians.get(k, 0) else 'low'} {LABELS.get(k, k)}"
+            return f"feeling '{v}'" if v else "mental state not answered"
+        try:
+            return f"{'high' if float(v) >= medians.get(k, 0) else 'low'} {LABELS.get(k, k)}"
+        except (TypeError, ValueError):
+            return f"{LABELS.get(k, k)} (not answered)"
 
     raise_risk = [(describe(k), round(v, 2)) for k, v in s[::-1].items() if v > 0.05][:top_n]
     lower_risk = [(describe(k), round(v, 2)) for k, v in s.items() if v < -0.05][:top_n]

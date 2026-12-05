@@ -4,6 +4,22 @@ from datetime import date, timedelta
 from core import clock
 
 
+def work_end(start: date, deadline: date) -> date:
+    """Last working day before the deadline (the same buffer schedule() keeps)."""
+    span = (deadline - start).days
+    return deadline if span <= 0 else _window(span, start, deadline)[1]
+
+
+def moved_summary(before: dict, after: dict) -> str:
+    """'4 steps moved, latest now Fri 15 Jan' from {step_id: date} before / after a change ('' if nothing moved)."""
+    norm = lambda d: date.fromisoformat(d) if isinstance(d, str) else d
+    moved = [k for k in after if k in before and norm(before[k]) != norm(after[k])]
+    if not moved:
+        return ""
+    latest = max(norm(v) for v in after.values())
+    return f"{len(moved)} step{'s' if len(moved) != 1 else ''} moved, latest now {latest:%a %d %b}"
+
+
 def _window(span: int, start: date, deadline: date) -> tuple[int, date]:
     """Working days and the last working day, keeping a buffer before the real deadline
     (1 day for short tasks, ~10% for long ones) so the student finishes early instead of on the last night."""
@@ -21,14 +37,28 @@ def schedule(subtasks: list[dict], deadline: date, start: date | None = None) ->
     longest role (the critical path), so members no longer wait for each other's unrelated steps.
     The order of the returned list is the order of the input.
     """
+    if not subtasks:
+        return []
     start = start or clock.today()
     span = (deadline - start).days
     if span <= 0:
         return [{**s, "planned_due": deadline} for s in subtasks]
     work_days, work_end = _window(span, start, deadline)
     roles = {s.get("role") for s in subtasks if s.get("role")}
-    out = (_sequential if len(roles) < 2 else _parallel)(subtasks, start, work_days, work_end)
-    return respect_dependencies(out, work_end)
+    # work through the phases in their natural order (Prepare -> Design -> ...), whatever order the list is in
+    # (steps added later are appended at the end); the result keeps the order of the input
+    seen = list(dict.fromkeys(s.get("phase") or "" for s in subtasks))
+    rank = {p: (PHASE_ORDER.index(p) if p in PHASE_ORDER else len(PHASE_ORDER) + seen.index(p)) for p in seen}
+    order = sorted(range(len(subtasks)), key=lambda i: (rank[subtasks[i].get("phase") or ""], i))
+    planned = (_sequential if len(roles) < 2 else _parallel)([subtasks[i] for i in order], start, work_days, work_end)
+    out = [None] * len(subtasks)
+    for pos, i in enumerate(order):
+        out[i] = planned[pos]
+    from core.turnitin import place_checkpoints        # Turnitin check 2–3 days before the submission step
+    return place_checkpoints(respect_dependencies(out, work_end))
+
+
+PHASE_ORDER = ["Prepare", "Design", "Implementation", "Documentation & presentation"]
 
 
 def _dependency_index(steps: list[dict]) -> list[list[int]]:
